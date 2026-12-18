@@ -6,7 +6,15 @@ const base64 = Buffer.from(bytes).toString("base64");
 
 describe("buildModelInput", () => {
   it("sends the image as a data URI with the planned target and format", () => {
-    expect(buildModelInput({ bytes, mimeType: "image/png", targetMegapixels: 2, outputFormat: "webp", enhanceDetails: true })).toEqual({
+    const request = {
+      bytes,
+      mimeType: "image/png",
+      targetMegapixels: 2,
+      outputFormat: "webp" as const,
+      enhanceDetails: true,
+      gateway: "default",
+    };
+    expect(buildModelInput(request)).toEqual({
       image: `data:image/png;base64,${base64}`,
       target: 2,
       output_format: "webp",
@@ -59,17 +67,25 @@ describe("runUpscaleModel", () => {
       targetMegapixels: 1,
       outputFormat: "webp",
       enhanceDetails: false,
+      gateway: "my-gateway",
     });
     expect(new Uint8Array(output)).toEqual(bytes);
     expect(ai.run).toHaveBeenCalledWith("pruna/p-image-upscale", expect.objectContaining({ target: 1 }), {
-      gateway: { id: "image-upscale" },
+      gateway: { id: "my-gateway" },
       signal: expect.any(AbortSignal),
     });
   });
 
   it("explains the AI Gateway billing error", async () => {
     const ai = { run: vi.fn(async () => Promise.reject(new Error("2049: Invalid User Credentials"))) };
-    const request = { bytes, mimeType: "image/png", targetMegapixels: 1, outputFormat: "webp" as const, enhanceDetails: false };
-    await expect(runUpscaleModel(ai, request)).rejects.toThrow(/"image-upscale" gateway needs authentication/);
+    const request = {
+      bytes,
+      mimeType: "image/png",
+      targetMegapixels: 1,
+      outputFormat: "webp" as const,
+      enhanceDetails: false,
+      gateway: "default",
+    };
+    await expect(runUpscaleModel(ai, request)).rejects.toThrow(/"default" gateway needs authentication/);
   });
 });

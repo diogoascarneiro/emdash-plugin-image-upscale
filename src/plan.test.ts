@@ -11,7 +11,6 @@ import {
   outputFilename,
   planUpscale,
   publicErrorMessage,
-  PRUNA_UPSCALER_ENABLED,
   resolveSettings,
   effectiveOutputFormat,
   UpscaleError,
@@ -75,8 +74,13 @@ describe("resolveSettings", () => {
     });
   });
 
-  it("only allows Pruna while its flag is on", () => {
-    expect(resolveSettings({ upscaler: "pruna" }).upscaler).toBe(PRUNA_UPSCALER_ENABLED ? "pruna" : "cloudflare-images");
+  it("keeps Pruna when chosen", () => {
+    expect(resolveSettings({ upscaler: "pruna" }).upscaler).toBe("pruna");
+  });
+
+  it("keeps a valid AI Gateway id and falls back to default otherwise", () => {
+    expect(resolveSettings({ aiGateway: "blog_gateway-1" }).aiGateway).toBe("blog_gateway-1");
+    for (const aiGateway of ["", "has space", "a".repeat(65), 5, null]) expect(resolveSettings({ aiGateway }).aiGateway).toBe("default");
   });
 });
 

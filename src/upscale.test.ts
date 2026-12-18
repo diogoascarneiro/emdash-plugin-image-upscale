@@ -2,8 +2,10 @@ import { DummyDriver, Kysely, type DatabaseConnection, PostgresAdapter, Postgres
 import { describe, expect, it, vi } from "vitest";
 import type { PluginContext } from "emdash";
 import { forgetMedia } from "./copies";
-import { DEFAULT_SETTINGS, planUpscale, UpscaleError } from "./plan";
+import { runUpscaleModel } from "./model";
+import { DEFAULT_SETTINGS, planUpscale, publicErrorMessage, UpscaleError } from "./plan";
 import { hasTransparency } from "./transparency";
+import { env as workersEnv } from "cloudflare:workers";
 import { deleteMediaIfUnused, findMediaUsage, likePattern, listLibraryImages, TransparentImageError, upscaleMedia } from "./upscale";
 
 const { requestContext } = vi.hoisted(() => ({ requestContext: { db: undefined as unknown } }));
@@ -16,6 +18,11 @@ vi.mock("./copies", async (importOriginal) => ({
 vi.mock("./transparency", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./transparency")>()),
   hasTransparency: vi.fn(() => false),
+}));
+
+vi.mock("./model", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./model")>()),
+  runUpscaleModel: vi.fn(),
 }));
 
 vi.mock("./cloudflare-images", () => ({ upscaleWithCloudflareImages: vi.fn(async () => new ArrayBuffer(8)) }));
@@ -377,5 +384,42 @@ describe("upscaleMedia swapping files in place", () => {
     await expect(upscale).rejects.toBeInstanceOf(UpscaleError);
     await expect(upscale).rejects.toThrow("The media item changed while it was being upscaled; nothing was replaced");
     expect(transaction).toHaveBeenCalledOnce();
+  });
+});
+
+// The generated Env type predates the AI binding.
+const env = workersEnv as unknown as Record<string, unknown>;
+
+describe("upscaleMedia with Pruna", () => {
+  const original = { id: "M1", filename: "photo.jpg", mimeType: "image/jpeg", width: 640, height: 480, size: 1000 };
+  const pruna = { ...DEFAULT_SETTINGS, upscaler: "pruna" as const, aiGateway: "my-gateway" };
+
+  function setup() {
+    const { db } = fakeDb((statement) => (statement.includes("FROM media WHERE id") ? [{ storage_key: "M1.jpg" }] : []));
+    requestContext.db = db;
+    return {
+      media: {
+        get: vi.fn(async () => original),
+        readBytes: vi.fn(async () => ({ bytes: new Uint8Array(8), mimeType: "image/jpeg" })),
+        upload: vi.fn(),
+        delete: vi.fn(),
+      },
+      storage: {},
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as PluginContext;
+  }
+
+  it("runs the model through the AI Gateway from the settings", async () => {
+    env.AI = { run: vi.fn() };
+    vi.mocked(runUpscaleModel).mockRejectedValueOnce(new UpscaleError("stop here"));
+    await expect(upscaleMedia(setup(), "M1", { deleteOriginal: false, settings: pruna })).rejects.toThrow("stop here");
+    expect(runUpscaleModel).toHaveBeenCalledWith(env.AI, expect.objectContaining({ gateway: "my-gateway" }));
+  });
+
+  it("tells the user about the missing AI binding instead of a generic error", async () => {
+    delete env.AI;
+    const error = await upscaleMedia(setup(), "M1", { deleteOriginal: false, settings: pruna }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(UpscaleError);
+    expect(publicErrorMessage(error)).toContain("Pruna needs the Workers AI binding");
   });
 });

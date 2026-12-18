@@ -48,7 +48,7 @@ import {
   MAX_IMAGES_AT_A_TIME,
   MAX_TARGET_MEGAPIXELS,
   planUpscale,
-  PRUNA_UPSCALER_ENABLED,
+  AI_GATEWAY_ID_PATTERN,
   SKIP_REASON_LABELS,
   USAGE_INDEX_FILTERS,
   type LibraryFilterName,
@@ -1059,12 +1059,15 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
     setDraft((current) => ({ ...current, [key]: value }));
   const dirty = !sameSettings(draft, settings);
   const usesPruna = draft.upscaler === "pruna";
+  const gatewayValid = AI_GATEWAY_ID_PATTERN.test(draft.aiGateway);
 
   const save = async () => {
     setSaving(true);
     setSaveError(null);
     try {
-      const saved = await callRoute<UpscaleSettings>("settings/save", draft);
+      // The gateway field is hidden unless Pruna is picked, so an invalid leftover falls back to the saved one.
+      const values = gatewayValid ? draft : { ...draft, aiGateway: settings.aiGateway };
+      const saved = await callRoute<UpscaleSettings>("settings/save", values);
       onSaved(saved);
       setDraft(saved);
       toasts.add({ title: "Settings saved", variant: "success" });
@@ -1085,14 +1088,12 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
             {usesPruna ? "" : " Output is WebP."}
           </p>
         </div>
-        {PRUNA_UPSCALER_ENABLED && (
-          <Select
-            label="Upscaler"
-            value={draft.upscaler}
-            onValueChange={(value) => update("upscaler", value === "pruna" ? "pruna" : "cloudflare-images")}
-            items={UPSCALER_LABELS}
-          />
-        )}
+        <Select
+          label="Upscaler"
+          value={draft.upscaler}
+          onValueChange={(value) => update("upscaler", value === "pruna" ? "pruna" : "cloudflare-images")}
+          items={UPSCALER_LABELS}
+        />
         <Radio.Group
           legend="Target"
           appearance="segmented"
@@ -1121,7 +1122,13 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
               />
               <p className="text-sm text-kumo-subtle">Sharper textures, but the model may invent detail in small text or diagrams.</p>
             </div>
-            <p className="text-sm text-kumo-subtle">Pruna runs through AI Gateway and needs AI Gateway credits.</p>
+            <Input
+              label="AI Gateway"
+              value={draft.aiGateway}
+              onChange={(event) => update("aiGateway", event.target.value.trim())}
+              error={gatewayValid ? undefined : "Letters, numbers, dashes and underscores, up to 64 characters."}
+              description={`Pruna is billed through this gateway's AI Gateway credits, so it needs authentication on and Unified billing. "default" is created on first use.`}
+            />
           </>
         )}
       </section>
@@ -1184,7 +1191,7 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
               >
                 Discard
               </Button>
-              <Button variant="primary" loading={saving} onClick={save}>
+              <Button variant="primary" loading={saving} disabled={usesPruna && !gatewayValid} onClick={save}>
                 Save changes
               </Button>
             </span>

@@ -1,8 +1,6 @@
 import { readCappedBody, UPSCALE_TIMEOUT_MS, UpscaleError, type OutputFormat } from "./plan";
 
 export const UPSCALE_MODEL = "pruna/p-image-upscale";
-// shortcut: a fixed gateway name, fine while Pruna is behind PRUNA_UPSCALER_ENABLED; make it a plugin option before turning Pruna on.
-export const AI_GATEWAY_ID = "image-upscale";
 const WEBP_OUTPUT_QUALITY = 90;
 
 export interface AiBinding {
@@ -19,6 +17,8 @@ export interface UpscaleRequest {
   targetMegapixels: number;
   outputFormat: OutputFormat;
   enhanceDetails: boolean;
+  /** AI Gateway id; not part of the model input. */
+  gateway: string;
 }
 
 export function buildModelInput(request: UpscaleRequest): Record<string, unknown> {
@@ -69,7 +69,7 @@ export async function runUpscaleModel(ai: AiBinding, request: UpscaleRequest): P
   let response: unknown;
   try {
     response = await ai.run(UPSCALE_MODEL, buildModelInput(request), {
-      gateway: { id: AI_GATEWAY_ID },
+      gateway: { id: request.gateway },
       signal: AbortSignal.timeout(UPSCALE_TIMEOUT_MS),
     });
   } catch (error) {
@@ -77,7 +77,7 @@ export async function runUpscaleModel(ai: AiBinding, request: UpscaleRequest): P
     if (!billingError) throw error;
     throw new UpscaleError(
       `Workers AI rejected the request (error ${billingError[1]}). ${UPSCALE_MODEL} is billed through AI Gateway unified billing: ` +
-        `the "${AI_GATEWAY_ID}" gateway needs authentication turned on and AI Gateway credits on the account.`,
+        `the "${request.gateway}" gateway needs authentication turned on and AI Gateway credits on the account.`,
       { cause: error },
     );
   }

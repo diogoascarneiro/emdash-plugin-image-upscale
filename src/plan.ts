@@ -2,10 +2,6 @@ export type UpscaleMode = "replace" | "new";
 export type OutputFormat = "webp" | "png";
 export type Upscaler = "cloudflare-images" | "pruna";
 
-// Turns the Pruna (Workers AI) upscaler on. While false, every upscale uses Cloudflare Images
-// and the admin hides the upscaler choice and Pruna-only options.
-export const PRUNA_UPSCALER_ENABLED = false;
-
 export interface UpscaleSettings {
   autoUpscale: boolean;
   upscaler: Upscaler;
@@ -13,6 +9,8 @@ export interface UpscaleSettings {
   outputFormat: OutputFormat;
   autoDeleteOriginal: boolean;
   enhanceDetails: boolean;
+  /** The AI Gateway Pruna requests go through; "default" is created on first use. */
+  aiGateway: string;
   /** How many images a batch upscales at once, in the browser and on the server queue. */
   imagesAtATime: number;
 }
@@ -24,8 +22,12 @@ export const DEFAULT_SETTINGS: UpscaleSettings = {
   outputFormat: "webp",
   autoDeleteOriginal: false,
   enhanceDetails: true,
+  aiGateway: "default",
   imagesAtATime: 4,
 };
+
+/** AI Gateway ids: letters, numbers, dashes and underscores, up to 64 characters. */
+export const AI_GATEWAY_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export const MAX_IMAGES_AT_A_TIME = 4;
 // Also bounds the ids one batch/start request queues.
@@ -158,11 +160,12 @@ export function resolveSettings(raw: Partial<Record<keyof UpscaleSettings, unkno
   const targetMegapixels = Number(raw.targetMegapixels);
   return {
     autoUpscale: typeof raw.autoUpscale === "boolean" ? raw.autoUpscale : DEFAULT_SETTINGS.autoUpscale,
-    upscaler: raw.upscaler === "pruna" && PRUNA_UPSCALER_ENABLED ? "pruna" : DEFAULT_SETTINGS.upscaler,
+    upscaler: raw.upscaler === "pruna" ? "pruna" : DEFAULT_SETTINGS.upscaler,
     targetMegapixels: raw.targetMegapixels == null ? DEFAULT_SETTINGS.targetMegapixels : clampTargetMegapixels(targetMegapixels),
     outputFormat: raw.outputFormat === "png" || raw.outputFormat === "webp" ? raw.outputFormat : DEFAULT_SETTINGS.outputFormat,
     autoDeleteOriginal: typeof raw.autoDeleteOriginal === "boolean" ? raw.autoDeleteOriginal : DEFAULT_SETTINGS.autoDeleteOriginal,
     enhanceDetails: typeof raw.enhanceDetails === "boolean" ? raw.enhanceDetails : DEFAULT_SETTINGS.enhanceDetails,
+    aiGateway: typeof raw.aiGateway === "string" && AI_GATEWAY_ID_PATTERN.test(raw.aiGateway) ? raw.aiGateway : DEFAULT_SETTINGS.aiGateway,
     imagesAtATime: clampImagesAtATime(raw.imagesAtATime),
   };
 }

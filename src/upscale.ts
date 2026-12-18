@@ -40,7 +40,7 @@ async function getAi(): Promise<AiBinding> {
   const { env } = await import("cloudflare:workers");
   // The generated Env type predates the AI binding.
   const ai: unknown = Reflect.get(env, "AI");
-  if (!isAiBinding(ai)) throw new Error("The AI binding is not configured for this Worker");
+  if (!isAiBinding(ai)) throw new UpscaleError('Pruna needs the Workers AI binding: add "ai": { "binding": "AI" } to the wrangler config.');
   return ai;
 }
 
@@ -577,6 +577,7 @@ async function runPrunaUpscale(
     targetMegapixels,
     outputFormat: settings.outputFormat,
     enhanceDetails: settings.enhanceDetails,
+    gateway: settings.aiGateway,
   });
 }
 

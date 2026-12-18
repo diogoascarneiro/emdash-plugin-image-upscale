@@ -1,6 +1,6 @@
 import type { PluginContext, RouteContext } from "emdash";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PRUNA_UPSCALER_ENABLED, UpscaleError } from "./plan";
+import { DEFAULT_SETTINGS, UpscaleError } from "./plan";
 import { routes } from "./routes";
 import {
   checkImagesReachable,
@@ -149,15 +149,23 @@ describe("image upscale routes", () => {
   it("saves every setting and returns the stored values", async () => {
     const values = {
       autoUpscale: true,
-      upscaler: PRUNA_UPSCALER_ENABLED ? "pruna" : "cloudflare-images",
+      upscaler: "pruna",
       targetMegapixels: 3,
       outputFormat: "png",
       autoDeleteOriginal: false,
       enhanceDetails: false,
+      aiGateway: "blog-gateway",
       imagesAtATime: 2,
     };
     const request = routeContext(values);
     expect(await routes["settings/save"].handler(request)).toEqual(values);
+  });
+
+  it("refuses an AI Gateway id the binding wouldn't accept", async () => {
+    const values = { ...DEFAULT_SETTINGS, aiGateway: "not a gateway" };
+    const request = routeContext(values);
+    await expect(routes["settings/save"].handler(request)).rejects.toThrow();
+    expect(request.settings.set).not.toHaveBeenCalled();
   });
 
   it("scans content for usage unless the admin page already has it from EmDash's index", async () => {
@@ -339,8 +347,7 @@ describe("images-reachable", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  // Settings fall back to cloudflare-images while Pruna is off, so this branch can't be reached until it's on.
-  it.skipIf(!PRUNA_UPSCALER_ENABLED)("is reachable without checking when the upscaler isn't cloudflare-images", async () => {
+  it("is reachable without checking when the upscaler isn't cloudflare-images", async () => {
     const { kv, request } = reachableContext(null, "pruna");
     expect(await routes["images-reachable"].handler(request)).toEqual({ reachable: true });
     expect(checkImagesReachable).not.toHaveBeenCalled();

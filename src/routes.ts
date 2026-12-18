@@ -2,7 +2,7 @@ import { PluginRouteError, type PluginRoute } from "emdash";
 import { z } from "astro/zod";
 import { runAutoUpscale } from "./auto-upscale";
 import { batchRoutes, libraryFilterOptions, libraryFilterSchema, requireQueueConsumer } from "./batch";
-import { MAX_IMAGES_AT_A_TIME, MAX_TARGET_MEGAPIXELS, PRUNA_UPSCALER_ENABLED, publicErrorMessage, USAGE_INDEX_FILTERS } from "./plan";
+import { AI_GATEWAY_ID_PATTERN, MAX_IMAGES_AT_A_TIME, MAX_TARGET_MEGAPIXELS, publicErrorMessage, USAGE_INDEX_FILTERS } from "./plan";
 import { recordCopies } from "./copies";
 import { readSettings } from "./settings";
 import {
@@ -53,6 +53,7 @@ const settingsSchema = z.object({
   outputFormat: z.enum(["webp", "png"]),
   autoDeleteOriginal: z.boolean(),
   enhanceDetails: z.boolean(),
+  aiGateway: z.string().regex(AI_GATEWAY_ID_PATTERN),
   imagesAtATime: z.number().int().min(1).max(MAX_IMAGES_AT_A_TIME),
 });
 
@@ -67,9 +68,7 @@ export const routes: Record<string, PluginRoute> = {
     input: settingsSchema,
     handler: async (ctx) => {
       const values = settingsSchema.parse(ctx.input);
-      // While Pruna is off the draft always says cloudflare-images; keep the stored choice for when it's back.
-      const entries = Object.entries(values).filter(([key]) => PRUNA_UPSCALER_ENABLED || key !== "upscaler");
-      await Promise.all(entries.map(([key, value]) => ctx.settings.set(key, value)));
+      await Promise.all(Object.entries(values).map(([key, value]) => ctx.settings.set(key, value)));
       return readSettings(ctx);
     },
   },

@@ -1,13 +1,14 @@
 # emdash-plugin-image-upscale
 
-A native [EmDash](https://docs.emdashcms.com/) plugin that makes small media-library images sharper with Cloudflare
-Images' AI upscaling, swaps the upscaled copies into posts, and cleans up originals nothing uses.
+A native [EmDash](https://docs.emdashcms.com/) plugin that makes small media-library images sharper with AI upscaling
+(Cloudflare Images, or the Pruna model on Workers AI), swaps the upscaled copies into posts, and cleans up originals
+nothing uses.
 
 ## What it does
 
 - **Media library tab.** Lists every image with its size now and after upscaling. Open one, pick a target (1–4 MP) and
   upscale it.
-  - Images used in content get a new copy named `<name>-upscaled.webp`; the original isn't touched.
+  - Images used in content get a new copy named `<name>-upscaled.<ext>`; the original isn't touched.
   - Unused images are replaced in place after a confirm step, so they keep their id, alt text and caption. The old file
     is kept as "(original)" unless you turn that off.
 - **Replace in posts.** After an upscale, a checklist shows every post that uses the original. Ticked posts switch to
@@ -29,15 +30,31 @@ Images' AI upscaling, swaps the upscaled copies into posts, and cleans up origin
   after an EmDash upgrade.
 - EmDash's media usage index (EmDash 1.8+). The Cleanup views stay empty with a warning until the index is complete
   (`npx emdash media repair-usage`).
-- **Image Transformations** turned on for the site's Cloudflare zone. AI upscaling runs through `fetch()` with
-  `cf.image.upscale: "generate"`, and only for images served from that zone.
-- **Publicly reachable media files.** Cloudflare Images downloads each image from its URL, so
-  `/_emdash/api/media/file/*` must not sit behind Cloudflare Access or similar. The plugin shows a warning when it can't
-  fetch an image without credentials. This also means upscaling can't run in local dev.
-- React in the Astro config (`@astrojs/react`), plus `@cloudflare/kumo` and `@phosphor-icons/react` (peer dependencies;
-  EmDash's admin uses both).
+- React in the Astro config (`@astrojs/react`). The admin UI's components (Kumo and Phosphor icons) come with the
+  package, at the versions EmDash's admin uses.
+- One of the two upscalers below.
 
-Each upscale counts as one Images transformation (5,000 a month free, then billed per 1,000).
+## Upscalers
+
+Pick one in the plugin's Settings tab. Cloudflare Images is the default.
+
+|                                              | Cloudflare Images                                                                         | Pruna (`pruna/p-image-upscale`)                                                                           |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Runs through                                 | `fetch()` with `cf.image.upscale: "generate"`                                             | The Workers AI binding, through an AI Gateway                                                             |
+| Needs                                        | Image Transformations on for the site's zone, and media files reachable from the internet | An `AI` binding and AI Gateway credits                                                                    |
+| Output                                       | WebP                                                                                      | WebP or PNG, with an optional "enhance fine details" pass                                                 |
+| Local dev and sites behind Cloudflare Access | Don't work (see below)                                                                    | Work: the plugin sends the image bytes (local dev needs `wrangler login`; it uses your account's credits) |
+| Cost                                         | One Images transformation per upscale (5,000 a month free, then billed per 1,000)         | Billed per image through AI Gateway credits                                                               |
+
+**Cloudflare Images** downloads each image from its public URL, so `/_emdash/api/media/file/*` must not sit behind
+Cloudflare Access or similar, and the image must be served from the same zone. The plugin shows a warning when it can't
+fetch an image without credentials.
+
+**Pruna** is a third-party model, billed through AI Gateway
+[unified billing](https://developers.cloudflare.com/ai-gateway/features/unified-billing/). Set the gateway in Settings
+(`default` unless you change it; AI Gateway creates a gateway named `default` on the first request). The gateway needs
+authentication on and Workers AI billing set to **Unified billing**, and the account needs AI Gateway credits. The
+plugin explains error `2049` (gateway not authenticated) and `2021` (no credits) when they happen.
 
 ## Install
 
@@ -45,13 +62,6 @@ Each upscale counts as one Images transformation (5,000 a month free, then bille
 
 ```sh
 pnpm add emdash-plugin-image-upscale
-```
-
-Kumo and Phosphor are peer dependencies. Install the versions your EmDash admin uses (check `@emdash-cms/admin`'s
-dependencies), so the plugin's dialogs, tooltips and toasts share the admin's copy:
-
-```sh
-pnpm add @cloudflare/kumo@<admin's version> @phosphor-icons/react@<admin's version>
 ```
 
 ### 1. Register the plugin
@@ -93,6 +103,8 @@ Batch jobs on the server and automatic upscaling use a queue bound as `IMAGE_UPS
   // The Worker file from step 3; the queue() handler only runs from your own entry.
   "main": "./src/worker.ts",
   "compatibility_flags": ["nodejs_compat"],
+  // Only for the Pruna upscaler.
+  "ai": { "binding": "AI" },
   // One consumer at a time with up to 4 messages, so the plugin's "Images at a time" setting (1–4) is the real
   // concurrency. The plugin expects max_retries: 3.
   "queues": {
@@ -139,7 +151,7 @@ storage as the admin.
 ## Using it
 
 Open **Image upscale** in the EmDash admin sidebar (`/_emdash/admin/plugins/image-upscale/`). The Settings tab sets the
-target size, how many images run at once, and automatic upscaling.
+upscaler, the target size, how many images run at once, and automatic upscaling.
 
 Older post revisions aren't checked before a delete. If an editor restores a revision that used a deleted image, the
 image shows as missing. The admin says so next to every delete option.
@@ -170,9 +182,9 @@ pnpm pack                                   # emdash-plugin-image-upscale-0.1.0.
 cd ../my-site && pnpm add ../emdash-plugin-image-upscale/emdash-plugin-image-upscale-0.1.0.tgz
 ```
 
-pnpm keeps its copy of a tarball with the same name and version. After re-packing, delete
-`node_modules/.pnpm/emdash-plugin-image-upscale@*` in the site and run `pnpm install --force`.
+pnpm keeps its copy of a tarball with the same name and version. After re-packing, reinstall it in the site with
+`pnpm remove emdash-plugin-image-upscale && pnpm store prune && pnpm add <path to the .tgz>`.
 
-A second upscaler, Pruna (`pruna/p-image-upscale` on Workers AI through AI Gateway), is in the code but turned off with
-`PRUNA_UPSCALER_ENABLED` in `src/plan.ts`. It needs an `AI` binding, an AI Gateway named `image-upscale` with
-authentication on, and AI Gateway credits.
+## License
+
+[MIT](LICENSE)

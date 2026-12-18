@@ -2,8 +2,8 @@
   "name": "emdash-plugin-image-upscale",
   "version": "0.1.0",
   "private": true,
-  "description": "Native EmDash plugin that upscales small media-library images with Cloudflare Images AI upscaling, swaps the copies into posts and cleans up originals nothing uses.",
-  "license": "UNLICENSED",
+  "description": "Native EmDash plugin that upscales small media-library images with AI (Cloudflare Images or Pruna on Workers AI), swaps the copies into posts and cleans up originals nothing uses.",
+  "license": "MIT",
   "author": "Diogo Carneiro",
   "repository": {
     "type": "git",
@@ -14,7 +14,8 @@
     "emdash-plugin",
     "image",
     "upscale",
-    "cloudflare-images"
+    "cloudflare-images",
+    "workers-ai"
   ],
   "type": "module",
   "sideEffects": false,
@@ -42,7 +43,8 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsdown",
@@ -53,20 +55,19 @@
     "prepack": "pnpm build"
   },
   "dependencies": {
+    "@cloudflare/kumo": "2.19.0",
+    "@phosphor-icons/react": "^2.1.10",
     "upng-js": "^2.1.0"
   },
   "peerDependencies": {
-    "@cloudflare/kumo": "^2.19.0",
-    "@phosphor-icons/react": "^2.1.0",
     "astro": ">=7.0.0",
     "emdash": ">=1.8.0 <1.9.0",
     "kysely": "^0.29.0",
-    "react": "^18.0.0 || ^19.0.0"
+    "react": "^18.0.0 || ^19.0.0",
+    "react-dom": "^18.0.0 || ^19.0.0"
   },
   "devDependencies": {
-    "@cloudflare/kumo": "2.19.0",
     "@cloudflare/workers-types": "^4.20260305.1",
-    "@phosphor-icons/react": "2.1.10",
     "@types/node": "26.1.2",
     "@types/react": "19.2.17",
     "@types/upng-js": "2.1.5",
@@ -80,5 +81,9 @@
     "typescript": "^5.9.3",
     "vitest": "4.1.10"
   },
-  "packageManager": "pnpm@12.4.2"
+  "packageManager": "pnpm@12.4.2",
+  "homepage": "https://github.com/diogoascarneiro/emdash-plugin-image-upscale#readme",
+  "bugs": {
+    "url": "https://github.com/diogoascarneiro/emdash-plugin-image-upscale/issues"
+  }
 }
