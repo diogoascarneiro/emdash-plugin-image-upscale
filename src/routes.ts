@@ -11,10 +11,12 @@ import {
   errorFields,
   findMediaUsage,
   findUnlinkedCopies,
+  hasAiBinding,
   isUsageIndexComplete,
   countLibraryImages,
   listLibraryImages,
   upscaleMedia,
+  AI_BINDING_MISSING,
 } from "./upscale";
 
 export const LIBRARY_PAGE_SIZE = 25;
@@ -68,6 +70,7 @@ export const routes: Record<string, PluginRoute> = {
     input: settingsSchema,
     handler: async (ctx) => {
       const values = settingsSchema.parse(ctx.input);
+      if (values.upscaler === "pruna" && !(await hasAiBinding())) throw new PluginRouteError("NO_AI_BINDING", AI_BINDING_MISSING, 400);
       await Promise.all(Object.entries(values).map(([key, value]) => ctx.settings.set(key, value)));
       return readSettings(ctx);
     },
@@ -160,6 +163,9 @@ export const routes: Record<string, PluginRoute> = {
         throw new PluginRouteError("LINK_COPIES_FAILED", publicErrorMessage(error), 400);
       }
     },
+  },
+  "ai-binding": {
+    handler: async () => ({ available: await hasAiBinding() }),
   },
   "images-reachable": {
     handler: async (ctx) => {

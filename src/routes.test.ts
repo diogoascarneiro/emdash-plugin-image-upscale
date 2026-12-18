@@ -7,6 +7,7 @@ import {
   deleteMediaIfUnused,
   findMediaUsage,
   findUnlinkedCopies,
+  hasAiBinding,
   isUsageIndexComplete,
   countLibraryImages,
   listLibraryImages,
@@ -20,6 +21,8 @@ vi.mock("./upscale", () => ({
   errorFields: (error: Error) => ({ error: error.message }),
   findMediaUsage: vi.fn(),
   findUnlinkedCopies: vi.fn(),
+  hasAiBinding: vi.fn(),
+  AI_BINDING_MISSING: "Pruna needs the Workers AI binding",
   isUsageIndexComplete: vi.fn(),
   countLibraryImages: vi.fn(),
   listLibraryImages: vi.fn(),
@@ -157,8 +160,21 @@ describe("image upscale routes", () => {
       aiGateway: "blog-gateway",
       imagesAtATime: 2,
     };
+    vi.mocked(hasAiBinding).mockResolvedValue(true);
     const request = routeContext(values);
     expect(await routes["settings/save"].handler(request)).toEqual(values);
+  });
+
+  it("refuses Pruna when the site has no AI binding", async () => {
+    vi.mocked(hasAiBinding).mockResolvedValue(false);
+    const request = routeContext({ ...DEFAULT_SETTINGS, upscaler: "pruna" });
+    await expect(routes["settings/save"].handler(request)).rejects.toThrow(/Workers AI binding/);
+    expect(request.settings.set).not.toHaveBeenCalled();
+  });
+
+  it("reports whether the AI binding is there", async () => {
+    vi.mocked(hasAiBinding).mockResolvedValue(false);
+    expect(await routes["ai-binding"].handler(routeContext({}))).toEqual({ available: false });
   });
 
   it("refuses an AI Gateway id the binding wouldn't accept", async () => {

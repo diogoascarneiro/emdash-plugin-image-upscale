@@ -36,11 +36,21 @@ function isKysely(value: unknown): value is Kysely<unknown> {
   return typeof value === "object" && value !== null && "executeQuery" in value && typeof value.executeQuery === "function";
 }
 
-async function getAi(): Promise<AiBinding> {
+export const AI_BINDING_MISSING = 'Pruna needs the Workers AI binding: add "ai": { "binding": "AI" } to the wrangler config.';
+
+async function readAiBinding(): Promise<unknown> {
   const { env } = await import("cloudflare:workers");
   // The generated Env type predates the AI binding.
-  const ai: unknown = Reflect.get(env, "AI");
-  if (!isAiBinding(ai)) throw new UpscaleError('Pruna needs the Workers AI binding: add "ai": { "binding": "AI" } to the wrangler config.');
+  return Reflect.get(env, "AI");
+}
+
+export async function hasAiBinding(): Promise<boolean> {
+  return isAiBinding(await readAiBinding());
+}
+
+async function getAi(): Promise<AiBinding> {
+  const ai = await readAiBinding();
+  if (!isAiBinding(ai)) throw new UpscaleError(AI_BINDING_MISSING);
   return ai;
 }
 

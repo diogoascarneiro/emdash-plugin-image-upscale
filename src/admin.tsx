@@ -1055,6 +1055,12 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
   const [draft, setDraft] = useState(settings);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [aiBinding, setAiBinding] = useState<boolean | null>(null);
+  useEffect(() => {
+    callRoute<{ available: boolean }>("ai-binding")
+      .then(({ available }) => setAiBinding(available))
+      .catch(() => setAiBinding(null));
+  }, []);
   const update = <K extends keyof UpscaleSettings>(key: K, value: UpscaleSettings[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
   const dirty = !sameSettings(draft, settings);
@@ -1092,7 +1098,22 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
           label="Upscaler"
           value={draft.upscaler}
           onValueChange={(value) => update("upscaler", value === "pruna" ? "pruna" : "cloudflare-images")}
-          items={UPSCALER_LABELS}
+          renderValue={(value) => UPSCALER_LABELS[value === "pruna" ? "pruna" : "cloudflare-images"]}
+          items={{
+            "cloudflare-images": UPSCALER_LABELS["cloudflare-images"],
+            pruna: {
+              label:
+                aiBinding === false ? (
+                  <span className="grid">
+                    {UPSCALER_LABELS.pruna}
+                    <span className="text-xs text-kumo-subtle">Needs the AI binding in the wrangler config</span>
+                  </span>
+                ) : (
+                  UPSCALER_LABELS.pruna
+                ),
+              disabled: aiBinding === false,
+            },
+          }}
         />
         <Radio.Group
           legend="Target"

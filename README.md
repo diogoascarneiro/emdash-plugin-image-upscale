@@ -36,7 +36,8 @@ nothing uses.
 
 ## Upscalers
 
-Pick one in the plugin's Settings tab. Cloudflare Images is the default.
+Pick one in the plugin's Settings tab. Cloudflare Images is the default, and Pruna is opt-in: a site needs no `AI`
+binding, gateway or credits unless someone picks it. On a site without the `AI` binding, Pruna is greyed out.
 
 |                                              | Cloudflare Images                                                                         | Pruna (`pruna/p-image-upscale`)                                                                           |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
