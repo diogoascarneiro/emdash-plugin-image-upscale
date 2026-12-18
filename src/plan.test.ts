@@ -82,7 +82,7 @@ describe("resolveSettings", () => {
 
 describe("filenames", () => {
   it("adds -upscaled and swaps the extension for the output format", () => {
-    expect(outputFilename("BLOG-3485 1.png", "webp")).toBe("BLOG-3485 1-upscaled.webp");
+    expect(outputFilename("photo 1.png", "webp")).toBe("photo 1-upscaled.webp");
     expect(outputFilename("no-extension", "png")).toBe("no-extension-upscaled.png");
   });
 

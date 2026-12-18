@@ -41,8 +41,17 @@ Each upscale counts as one Images transformation (5,000 a month free, then bille
 
 ## Install
 
+> Not published to npm yet. Until it is, install a packed tarball (see [Development](#development)).
+
 ```sh
 pnpm add emdash-plugin-image-upscale
+```
+
+Kumo and Phosphor are peer dependencies. Install the versions your EmDash admin uses (check `@emdash-cms/admin`'s
+dependencies), so the plugin's dialogs, tooltips and toasts share the admin's copy:
+
+```sh
+pnpm add @cloudflare/kumo@<admin's version> @phosphor-icons/react@<admin's version>
 ```
 
 ### 1. Register the plugin
@@ -81,6 +90,8 @@ Batch jobs on the server and automatic upscaling use a queue bound as `IMAGE_UPS
 
 ```jsonc
 {
+  // The Worker file from step 3; the queue() handler only runs from your own entry.
+  "main": "./src/worker.ts",
   "compatibility_flags": ["nodejs_compat"],
   // One consumer at a time with up to 4 messages, so the plugin's "Images at a time" setting (1–4) is the real
   // concurrency. The plugin expects max_retries: 3.
@@ -163,4 +174,5 @@ pnpm keeps its copy of a tarball with the same name and version. After re-packin
 `node_modules/.pnpm/emdash-plugin-image-upscale@*` in the site and run `pnpm install --force`.
 
 A second upscaler, Pruna (`pruna/p-image-upscale` on Workers AI through AI Gateway), is in the code but turned off with
-`PRUNA_UPSCALER_ENABLED` in `src/plan.ts`. It needs an `AI` binding and AI Gateway credits.
+`PRUNA_UPSCALER_ENABLED` in `src/plan.ts`. It needs an `AI` binding, an AI Gateway named `image-upscale` with
+authentication on, and AI Gateway credits.
