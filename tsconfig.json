@@ -1,0 +1,9 @@
+{
+  "extends": "astro/tsconfigs/strict",
+  "compilerOptions": {
+    "types": ["node", "react", "@cloudflare/workers-types"],
+    "jsx": "react-jsx",
+    "noEmit": true
+  },
+  "include": ["src", "test", "*.config.ts"]
+}

@@ -1,0 +1,166 @@
+# emdash-plugin-image-upscale
+
+A native [EmDash](https://docs.emdashcms.com/) plugin that makes small media-library images sharper with Cloudflare
+Images' AI upscaling, swaps the upscaled copies into posts, and cleans up originals nothing uses.
+
+## What it does
+
+- **Media library tab.** Lists every image with its size now and after upscaling. Open one, pick a target (1–4 MP) and
+  upscale it.
+  - Images used in content get a new copy named `<name>-upscaled.webp`; the original isn't touched.
+  - Unused images are replaced in place after a confirm step, so they keep their id, alt text and caption. The old file
+    is kept as "(original)" unless you turn that off.
+- **Replace in posts.** After an upscale, a checklist shows every post that uses the original. Ticked posts switch to
+  the copy (featured images, images in the body, galleries and the SEO image) and are published or saved as drafts.
+  Posts with unpublished edits are only saved as drafts.
+- **Cleanup tab.** Three steps with counts: originals to replace in posts, replaced originals to delete, and images
+  nothing uses. Every delete re-checks usage first and is skipped if the image is in use.
+- **Batch upscaling.** Pick images (or everything matching a search) and run them in a browser tab or on a Cloudflare
+  Queue. The Batch jobs tab shows progress, failures and retries.
+- **Automatic upscaling (optional).** New uploads below the target are upscaled on the queue, and the originals can be
+  deleted after 24 hours if nothing uses them.
+- **Safety.** Transparent images are skipped (AI upscaling turns see-through areas black), output with the wrong size or
+  shape is thrown away, and the media swap only commits if nothing changed during the upscale.
+
+## Requirements
+
+- EmDash **1.8.x** on Cloudflare Workers, with **Postgres** (for example through Hyperdrive). The plugin reads EmDash's
+  tables directly for fast library filters and usage checks, so it is tied to EmDash's schema and may need an update
+  after an EmDash upgrade.
+- EmDash's media usage index (EmDash 1.8+). The Cleanup views stay empty with a warning until the index is complete
+  (`npx emdash media repair-usage`).
+- **Image Transformations** turned on for the site's Cloudflare zone. AI upscaling runs through `fetch()` with
+  `cf.image.upscale: "generate"`, and only for images served from that zone.
+- **Publicly reachable media files.** Cloudflare Images downloads each image from its URL, so
+  `/_emdash/api/media/file/*` must not sit behind Cloudflare Access or similar. The plugin shows a warning when it can't
+  fetch an image without credentials. This also means upscaling can't run in local dev.
+- React in the Astro config (`@astrojs/react`), plus `@cloudflare/kumo` and `@phosphor-icons/react` (peer dependencies;
+  EmDash's admin uses both).
+
+Each upscale counts as one Images transformation (5,000 a month free, then billed per 1,000).
+
+## Install
+
+```sh
+pnpm add emdash-plugin-image-upscale
+```
+
+### 1. Register the plugin
+
+```js
+// astro.config.mjs
+import { imageUpscale } from "emdash-plugin-image-upscale";
+
+export default defineConfig({
+  integrations: [
+    react(),
+    emdash({
+      // ...
+      plugins: [imageUpscale()],
+    }),
+  ],
+});
+```
+
+The descriptor has no runtime imports, so it is safe to load in plain Node (for example from CLI tools that read the
+Astro config).
+
+In `astro dev`, Vite only finds the plugin's admin when the admin first loads, then re-bundles and reloads with two
+copies of React for a moment ("Invalid hook call"). Pre-bundle it to avoid that:
+
+```js
+vite: {
+  optimizeDeps: { include: ["emdash-plugin-image-upscale/admin"] },
+},
+```
+
+### 2. Add the queue and bindings
+
+Batch jobs on the server and automatic upscaling use a queue bound as `IMAGE_UPSCALE_QUEUE`. Create the queue first
+(`wrangler queues create <name>`), then add it to your wrangler config:
+
+```jsonc
+{
+  "compatibility_flags": ["nodejs_compat"],
+  // One consumer at a time with up to 4 messages, so the plugin's "Images at a time" setting (1–4) is the real
+  // concurrency. The plugin expects max_retries: 3.
+  "queues": {
+    "producers": [{ "binding": "IMAGE_UPSCALE_QUEUE", "queue": "my-site-image-upscale" }],
+    "consumers": [
+      {
+        "queue": "my-site-image-upscale",
+        "max_batch_size": 4,
+        "max_batch_timeout": 5,
+        "max_concurrency": 1,
+        "max_retries": 3,
+        "retry_delay": 60,
+      },
+    ],
+  },
+  // EmDash's one-minute cron runs the "delete originals after 24 hours" tasks.
+  "triggers": { "crons": ["* * * * *"] },
+}
+```
+
+Without the queue, upscaling one image and batches in the browser still work, and the server option is hidden. Don't
+turn on automatic upscaling without it: each upload then logs a `QUEUE_UNAVAILABLE` error instead of upscaling.
+
+Uploading or promoting a Worker version doesn't attach a queue consumer. If you deploy that way (for example for
+previews), add it once with `wrangler queues consumer add`.
+
+### 3. Forward queue messages from your Worker
+
+```ts
+// src/worker.ts
+import { EmDashWorker } from "@emdash-cms/cloudflare/worker";
+import { handleImageUpscaleQueue, type UpscaleQueueMessage } from "emdash-plugin-image-upscale/queue";
+
+export default class SiteWorker extends EmDashWorker {
+  async queue(batch: MessageBatch<unknown>) {
+    await handleImageUpscaleQueue(batch as { messages: readonly UpscaleQueueMessage[] });
+  }
+}
+```
+
+The handler runs each message through the plugin's routes inside EmDash's runtime, so it uses the same database and
+storage as the admin.
+
+## Using it
+
+Open **Image upscale** in the EmDash admin sidebar (`/_emdash/admin/plugins/image-upscale/`). The Settings tab sets the
+target size, how many images run at once, and automatic upscaling.
+
+Older post revisions aren't checked before a delete. If an editor restores a revision that used a deleted image, the
+image shows as missing. The admin says so next to every delete option.
+
+## Exports
+
+| Import                               | What it is                                                      |
+| ------------------------------------ | --------------------------------------------------------------- |
+| `emdash-plugin-image-upscale`        | `imageUpscale()`, the descriptor for `astro.config`             |
+| `emdash-plugin-image-upscale/plugin` | `createPlugin()`, loaded by EmDash at runtime                   |
+| `emdash-plugin-image-upscale/admin`  | The React admin pages, loaded by EmDash's admin                 |
+| `emdash-plugin-image-upscale/queue`  | `handleImageUpscaleQueue()`, for the Worker's `queue()` handler |
+
+## Development
+
+```sh
+pnpm install
+pnpm test        # Vitest
+pnpm typecheck   # tsc
+pnpm build       # tsdown → dist/
+```
+
+To try a local build in a site, pack it and install the tarball, so peer dependencies resolve from the site like a
+published package would:
+
+```sh
+pnpm pack                                   # emdash-plugin-image-upscale-0.1.0.tgz
+cd ../my-site && pnpm add ../emdash-plugin-image-upscale/emdash-plugin-image-upscale-0.1.0.tgz
+```
+
+pnpm keeps its copy of a tarball with the same name and version. After re-packing, delete
+`node_modules/.pnpm/emdash-plugin-image-upscale@*` in the site and run `pnpm install --force`.
+
+A second upscaler, Pruna (`pruna/p-image-upscale` on Workers AI through AI Gateway), is in the code but turned off with
+`PRUNA_UPSCALER_ENABLED` in `src/plan.ts`. It needs an `AI` binding and AI Gateway credits.

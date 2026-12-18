@@ -1,0 +1,694 @@
+import { CacheNamespace, getRequestContext, invalidateObjectCache, type PluginContext } from "emdash";
+import { sql, type Kysely, type RawBuilder } from "kysely";
+import { upscaleWithCloudflareImages } from "./cloudflare-images";
+import { COPIES_COLLECTION, findCopies, forgetMedia, recordCopy } from "./copies";
+import { hasTransparency, isKnownTransparent, mightHaveTransparency, rememberTransparent, TRANSPARENT_COLLECTION } from "./transparency";
+import { isAiBinding, runUpscaleModel, type AiBinding } from "./model";
+import { runWithConcurrency } from "./pool";
+import {
+  archivedOriginalFilename,
+  effectiveOutputFormat,
+  isExpectedOutput,
+  MAX_INPUT_BYTES,
+  MAX_OUTPUT_SIDE,
+  MAX_ASPECT_DRIFT,
+  MAX_SCALE,
+  MIN_OUTPUT_AREA_RATIO,
+  MIN_SCALE,
+  OUTPUT_MIME_TYPES,
+  outputFilename,
+  planUpscale,
+  SKIP_REASON_LABELS,
+  UpscaleError,
+  type UpscaleMode,
+  type UpscaleSettings,
+} from "./plan";
+
+// Plugins get no official DB handle; the request/cron context carries the scoped Hyperdrive connection.
+// Everything that touches it is Postgres-only and depends on EmDash internals (media, ec_*, revisions tables).
+function getDb(): Kysely<unknown> {
+  const db = getRequestContext()?.db;
+  if (!isKysely(db)) throw new Error("No EmDash database in the current request context");
+  return db;
+}
+
+function isKysely(value: unknown): value is Kysely<unknown> {
+  return typeof value === "object" && value !== null && "executeQuery" in value && typeof value.executeQuery === "function";
+}
+
+async function getAi(): Promise<AiBinding> {
+  const { env } = await import("cloudflare:workers");
+  // The generated Env type predates the AI binding.
+  const ai: unknown = Reflect.get(env, "AI");
+  if (!isAiBinding(ai)) throw new Error("The AI binding is not configured for this Worker");
+  return ai;
+}
+
+function describeCause(cause: unknown): string {
+  try {
+    return JSON.stringify(cause) ?? String(cause);
+  } catch {
+    return String(cause);
+  }
+}
+
+export function errorFields(error: unknown): { error: string; stack?: string; cause?: string } {
+  if (!(error instanceof Error)) return { error: String(error) };
+  const { cause } = error;
+  return {
+    error: error.message,
+    stack: error.stack,
+    ...(cause === undefined ? {} : { cause: cause instanceof Error ? (cause.stack ?? cause.message) : describeCause(cause) }),
+  };
+}
+
+type MediaWriteAccess = ReturnType<typeof requireMediaWrite>;
+
+function requireMediaWrite(ctx: PluginContext) {
+  const media = ctx.media;
+  if (!media?.readBytes || !media.upload || !media.delete)
+    throw new Error("image-upscale needs media:read, media:bytes:read and media:write");
+  return { ...media, readBytes: media.readBytes, upload: media.upload, delete: media.delete };
+}
+
+async function getStorageKey(db: Kysely<unknown>, mediaId: string): Promise<string | null> {
+  const { rows } = await sql<{ storage_key: string }>`SELECT storage_key FROM media WHERE id = ${mediaId}`.execute(db);
+  return rows[0]?.storage_key ?? null;
+}
+
+function mediaFileUrl(storageKey: string): string {
+  return `/_emdash/api/media/file/${storageKey}`;
+}
+
+export class MediaInUseError extends UpscaleError {}
+export class UpscaledCopyExistsError extends UpscaleError {}
+export class TransparentImageError extends UpscaleError {}
+
+/** What the admin needs to show and link one media item. */
+export interface MediaPreview {
+  id: string;
+  filename: string;
+  fileUrl: string;
+  mimeType: string;
+  width: number | null;
+  height: number | null;
+}
+
+export interface LibraryImage {
+  id: string;
+  filename: string;
+  mimeType: string;
+  width: number | null;
+  height: number | null;
+  size: number | null;
+  createdAt: string;
+  fileUrl: string;
+  /** The largest upscaled copy made from this image, if it still exists. */
+  copy: MediaPreview | null;
+  transparent: boolean;
+}
+
+export interface LibraryPage {
+  items: LibraryImage[];
+  total: number;
+}
+
+export type LibrarySort = "newest" | "oldest" | "smallest";
+
+export interface LibraryQuery {
+  page: number;
+  perPage: number;
+  search?: string;
+  /** Only images planUpscale would upscale at this target. */
+  candidatesForMegapixels?: number;
+  /** Only images nothing uses, or only images something uses, per EmDash's media usage index and the other tables the plugin scans. */
+  usage?: "unused" | "used";
+  /** Only images with an upscaled copy. */
+  withCopyOnly?: boolean;
+  sort?: LibrarySort;
+}
+
+const LIBRARY_ORDER: Record<LibrarySort, RawBuilder<unknown>> = {
+  newest: sql`created_at DESC, id DESC`,
+  oldest: sql`created_at ASC, id ASC`,
+  smallest: sql`width::float8 * height ASC NULLS LAST, id ASC`,
+};
+
+/**
+ * The same checks as planUpscale, in SQL, so page counts only include images that can be upscaled.
+ * NULLIF guards the divisions because Postgres may evaluate them before the width/height checks.
+ */
+function upscaleCandidateFilter(targetMegapixels: number): RawBuilder<unknown> {
+  const pixels = sql`(width::float8 * height)`;
+  const reachableMegapixels = sql`floor(least(
+    ${targetMegapixels}::float8,
+    ${pixels} * ${MAX_SCALE ** 2} / 1000000,
+    ${pixels} * power(${MAX_OUTPUT_SIDE}::float8 / NULLIF(greatest(width, height), 0), 2) / 1000000
+  ))`;
+  return sql`AND mime_type IN ('image/png', 'image/jpeg', 'image/webp') AND width > 0 AND height > 0
+    AND (size IS NULL OR size <= ${MAX_INPUT_BYTES})
+    AND ${pixels} < ${targetMegapixels * 1_000_000}
+    AND ${reachableMegapixels} >= 1
+    AND ${reachableMegapixels} * 1000000 / NULLIF(${pixels}, 0) >= ${MIN_SCALE ** 2}
+    AND filename !~ ${ARCHIVED_ORIGINAL_SQL_PATTERN}
+    AND NOT ${IS_TRANSPARENT}`;
+}
+
+// Mirrors isArchivedOriginal: kept originals are below target by definition, so they'd crowd the candidate list.
+const ARCHIVED_ORIGINAL_SQL_PATTERN = " \\(original\\)(\\.[^.]+)?$";
+
+// The plugin's own storage table, joined so the library can filter and sort on copies in SQL.
+const PLUGIN_ID = "image-upscale";
+const IS_TRANSPARENT = sql`EXISTS (
+    SELECT 1 FROM _plugin_storage t
+    WHERE t.plugin_id = ${PLUGIN_ID} AND t.collection = ${TRANSPARENT_COLLECTION} AND t.id = media.id
+  )`;
+
+const LARGEST_COPY_JOIN = sql`LEFT JOIN LATERAL (
+    SELECT c.id AS copy_id, c.filename AS copy_filename, c.mime_type AS copy_mime_type,
+      c.width AS copy_width, c.height AS copy_height, c.storage_key AS copy_storage_key
+    FROM _plugin_storage p JOIN media c ON c.id = (p.data::jsonb ->> 'copyId')
+    WHERE p.plugin_id = ${PLUGIN_ID} AND p.collection = ${COPIES_COLLECTION}
+      AND (p.data::jsonb ->> 'originalId') = media.id AND c.status = 'ready'
+    ORDER BY c.width::float8 * c.height DESC NULLS LAST
+    LIMIT 1
+  ) copy ON true`;
+
+// Media ids and storage keys start with a 26-character ULID, which is what these tables store or embed in URLs.
+const ULID_PATTERN = "[0-9A-HJKMNP-TV-Z]{26}";
+
+/**
+ * Content comes from EmDash's usage index (current generation of each source, trashed entries
+ * included, like the full scan). The other tables aren't indexed, so their ULIDs are collected once.
+ * Uncorrelated NOT IN lists let Postgres hash each list once instead of checking per image.
+ */
+function unusedCondition(): RawBuilder<unknown> {
+  const otherDocuments = sql.join(
+    OTHER_REFERENCE_TABLES.map(([table, , where]) => sql`SELECT row_to_json(t)::text AS doc FROM ${otherTableRows(table, where)}`),
+    sql` UNION ALL `,
+  );
+  const otherTokens = sql`SELECT token[1] FROM (${otherDocuments}) d, regexp_matches(d.doc, ${ULID_PATTERN}, 'g') AS token`;
+  // NOT IN matches nothing if the list holds a NULL, hence the IS NOT NULL.
+  return sql`media.id NOT IN (
+      SELECT u.media_id FROM _emdash_media_usage u
+      JOIN _emdash_media_usage_sources s ON s.source_key = u.source_key AND s.current_generation = u.generation
+      WHERE u.media_id IS NOT NULL
+    )
+    AND media.id NOT IN (${otherTokens})
+    AND left(media.storage_key, 26) NOT IN (${otherTokens})`;
+}
+
+/**
+ * ctx.media.list() is cursor-only with no size filter or search, so numbered pages
+ * and the filters read the media table directly.
+ */
+/** The FROM and WHERE shared by the library page and its counts. */
+function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">) {
+  const candidates = options.candidatesForMegapixels ? upscaleCandidateFilter(options.candidatesForMegapixels) : sql``;
+  const search = options.search ? sql`AND filename ILIKE ${likePattern(options.search)} ESCAPE '\\'` : sql``;
+  const usage =
+    options.usage === "unused" ? sql`AND (${unusedCondition()})` : options.usage === "used" ? sql`AND NOT (${unusedCondition()})` : sql``;
+  const withCopy = options.withCopyOnly ? sql`AND copy.copy_id IS NOT NULL` : sql``;
+  return {
+    from: sql`FROM media ${LARGEST_COPY_JOIN}`,
+    where: sql`WHERE status = 'ready' AND mime_type LIKE 'image/%' ${candidates} ${search} ${usage} ${withCopy}`,
+  };
+}
+
+export async function countLibraryImages(options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<number> {
+  const { from, where } = libraryScope(options);
+  const { rows } = await sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(getDb());
+  return Number(rows[0]?.total ?? 0);
+}
+
+export async function listLibraryImages(options: LibraryQuery): Promise<LibraryPage> {
+  const db = getDb();
+  const { from, where } = libraryScope(options);
+
+  const [{ rows }, { rows: countRows }] = await Promise.all([
+    sql<{
+      id: string;
+      filename: string;
+      mime_type: string;
+      width: number | null;
+      height: number | null;
+      size: number | null;
+      created_at: string;
+      storage_key: string;
+      copy_id: string | null;
+      copy_filename: string | null;
+      copy_mime_type: string | null;
+      copy_width: number | null;
+      copy_height: number | null;
+      copy_storage_key: string | null;
+      transparent: boolean;
+    }>`SELECT id, filename, mime_type, width, height, size, created_at, storage_key,
+         copy_id, copy_filename, copy_mime_type, copy_width, copy_height, copy_storage_key,
+         ${IS_TRANSPARENT} AS transparent
+       ${from} ${where}
+       ORDER BY ${LIBRARY_ORDER[options.sort ?? "newest"]} LIMIT ${options.perPage} OFFSET ${(options.page - 1) * options.perPage}`.execute(
+      db,
+    ),
+    sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(db),
+  ]);
+
+  return {
+    items: rows.map((row) => ({
+      id: row.id,
+      filename: row.filename,
+      mimeType: row.mime_type,
+      width: row.width,
+      height: row.height,
+      size: row.size,
+      createdAt: row.created_at,
+      fileUrl: mediaFileUrl(row.storage_key),
+      copy:
+        row.copy_id && row.copy_storage_key
+          ? {
+              id: row.copy_id,
+              filename: row.copy_filename ?? row.copy_id,
+              fileUrl: mediaFileUrl(row.copy_storage_key),
+              mimeType: row.copy_mime_type ?? "image/webp",
+              width: row.copy_width,
+              height: row.copy_height,
+            }
+          : null,
+      transparent: Boolean(row.transparent),
+    })),
+    total: Number(countRows[0]?.total ?? 0),
+  };
+}
+
+// EmDash's CONTENT_SOURCE_SCHEMA_VERSION; an EmDash upgrade that bumps it reads as "not ready" until reindexed.
+const USAGE_INDEX_SCHEMA_VERSION = 2;
+
+/** Mirrors EmDash's coverage check: every collection's content index is complete and current. */
+export async function isUsageIndexComplete(): Promise<boolean> {
+  try {
+    const { rows } = await sql<{ status: string | null; schema_version: number | null; reconciliation_required: number | null }>`
+      SELECT s.status, s.schema_version, s.reconciliation_required
+      FROM _emdash_collections c
+      LEFT JOIN _emdash_media_usage_index_status s
+        ON s.adapter_id = 'content-media' AND s.scope_type = 'collection' AND s.scope_key = c.slug
+    `.execute(getDb());
+    return rows.every(
+      (row) =>
+        row.status === "complete" && Number(row.schema_version) === USAGE_INDEX_SCHEMA_VERSION && !Number(row.reconciliation_required),
+    );
+  } catch {
+    // Older EmDash versions don't have the index tables.
+    return false;
+  }
+}
+
+export interface MediaUsage {
+  entries: Array<{ collection: string; id: string; title: string | null }>;
+  otherReferences: string[];
+}
+
+export function isInUse(usage: MediaUsage): boolean {
+  return usage.entries.length > 0 || usage.otherReferences.length > 0;
+}
+
+const COLLECTION_SLUG_PATTERN = /^[a-z0-9_]+$/;
+// The per-request pg pool holds a few connections and Workers cap open sockets at 6.
+const SCANS_AT_A_TIME = 2;
+// This plugin's own rows (copy pairs, batch results) name media ids but aren't uses.
+const OTHER_REFERENCE_TABLES: ReadonlyArray<readonly [table: string, label: string, where?: RawBuilder<unknown>]> = [
+  ["_emdash_seo", "SEO image"],
+  ["_emdash_bylines", "Byline"],
+  ["_emdash_byline_field_values", "Byline field"],
+  ["_emdash_byline_field_group_values", "Byline field"],
+  ["_emdash_sections", "Section"],
+  ["_emdash_widgets", "Widget"],
+  ["_emdash_menu_items", "Menu"],
+  ["_emdash_redirects", "Redirect"],
+  ["users", "User avatar"],
+  ["taxonomies", "Taxonomy"],
+  ["options", "Site settings"],
+  ["_plugin_storage", "Another plugin's data", sql`t.plugin_id <> ${PLUGIN_ID}`],
+];
+
+function otherTableRows(table: string, where: RawBuilder<unknown> | undefined): RawBuilder<unknown> {
+  return sql`${sql.table(table)} t WHERE ${where ?? sql`true`}`;
+}
+
+export function likePattern(value: string): string {
+  return `%${value.replace(/[\\%_]/g, "\\$&")}%`;
+}
+
+/**
+ * Posts copy the media id and storage key into their JSON (featured image `id`/`meta.storageKey`,
+ * rich-text `asset._ref`/`asset.url`), SEO images store the file URL, and bylines store the id.
+ * Includes trashed entries (they can be restored) and current drafts, but not revision history.
+ * The content scan is a full-text LIKE scan (~3 s on 8.6k local posts). The admin page skips it with
+ * includeContent: false when EmDash's media usage index can answer for content instead.
+ */
+export async function findMediaUsage(
+  mediaId: string,
+  options: { includeContent?: boolean; entriesPerCollection?: number } = {},
+): Promise<MediaUsage> {
+  const db = getDb();
+  const storageKey = await getStorageKey(db, mediaId);
+  if (!storageKey) throw new UpscaleError(`Media item not found: ${mediaId}`);
+  const idPattern = likePattern(mediaId);
+  const keyPattern = likePattern(storageKey);
+  const matches = (column: RawBuilder<unknown>) =>
+    sql`(${column} LIKE ${idPattern} ESCAPE '\\' OR ${column} LIKE ${keyPattern} ESCAPE '\\')`;
+
+  const scanContent = async (): Promise<MediaUsage["entries"]> => {
+    if (options.includeContent === false) return [];
+    const { rows: collections } = await sql<{ slug: string }>`SELECT slug FROM _emdash_collections`.execute(db);
+    const slugs = collections.map(({ slug }) => slug).filter((slug) => COLLECTION_SLUG_PATTERN.test(slug));
+    const perCollection: MediaUsage["entries"][] = [];
+    await runWithConcurrency([...slugs.entries()], SCANS_AT_A_TIME, async ([index, slug]) => {
+      const { rows } = await sql<{ id: string; title: string | null }>`
+            SELECT t.id, row_to_json(t)->>'title' AS title FROM ${sql.table(`ec_${slug}`)} t
+            WHERE ${matches(sql`row_to_json(t)::text`)}
+              OR EXISTS (SELECT 1 FROM revisions r WHERE r.id = t.draft_revision_id AND ${matches(sql`r.data`)})
+            LIMIT ${options.entriesPerCollection ?? 20}`.execute(db);
+      perCollection[index] = rows.map((row) => ({ collection: slug, id: row.id, title: row.title }));
+    });
+    return perCollection.flat();
+  };
+  const scanOtherTables = async (): Promise<string[]> => {
+    const found: Array<string | null> = [];
+    await runWithConcurrency([...OTHER_REFERENCE_TABLES.entries()], SCANS_AT_A_TIME, async ([index, [table, label, where]]) => {
+      const { rows } = await sql`SELECT 1 FROM ${otherTableRows(table, where)} AND ${matches(sql`row_to_json(t)::text`)} LIMIT 1`.execute(
+        db,
+      );
+      found[index] = rows.length > 0 ? label : null;
+    });
+    // Two byline tables share a label.
+    return [...new Set(found.filter((label) => label !== null))];
+  };
+
+  // One after the other: each scan group already holds two of the request's few database connections.
+  const entries = await scanContent();
+  const otherReferences = await scanOtherTables();
+  return { entries, otherReferences };
+}
+
+/**
+ * Swaps the file columns of two media rows in one statement, so the original id points at the
+ * upscaled file and the temporary row holds the original file. Each row is guarded on its own
+ * storage key, which Postgres re-checks after waiting on a concurrent update, and the transaction
+ * rolls back unless both rows changed, so a concurrent change updates nothing instead of half the pair.
+ */
+async function swapMediaFiles(
+  db: Kysely<unknown>,
+  swap: { originalId: string; originalKey: string; archiveId: string; upscaledKey: string; archivedFilename: string },
+): Promise<void> {
+  const run = async (trx: Kysely<unknown>) => {
+    const result = await sql`
+    UPDATE media AS target SET
+      storage_key = source.storage_key,
+      filename = CASE WHEN target.id = ${swap.archiveId} THEN ${swap.archivedFilename} ELSE source.filename END,
+      mime_type = source.mime_type,
+      size = source.size,
+      width = source.width,
+      height = source.height,
+      blurhash = source.blurhash,
+      dominant_color = source.dominant_color,
+      content_hash = source.content_hash
+    FROM media AS source
+    WHERE ((target.id = ${swap.originalId} AND source.id = ${swap.archiveId}) OR (target.id = ${swap.archiveId} AND source.id = ${swap.originalId}))
+      AND target.storage_key = CASE WHEN target.id = ${swap.originalId} THEN ${swap.originalKey} ELSE ${swap.upscaledKey} END
+  `.execute(trx);
+    if (Number(result.numAffectedRows ?? 0) !== 2)
+      throw new UpscaleError("The media item changed while it was being upscaled; nothing was replaced");
+  };
+  await (db.isTransaction ? run(db) : db.transaction().execute(run));
+}
+
+/** Only removes the upload if it still holds the upscaled file; after a committed swap it holds the original. */
+async function discardUpload(ctx: PluginContext, db: Kysely<unknown>, mediaId: string, upscaledKey: string): Promise<void> {
+  try {
+    if ((await getStorageKey(db, mediaId)) === upscaledKey) await requireMediaWrite(ctx).delete(mediaId);
+  } catch (error) {
+    // Best effort: the caller is already failing with the more useful error.
+    ctx.log.warn("image_upscale_discard_failed", { mediaId, ...errorFields(error) });
+  }
+}
+
+/** An earlier upscaled copy of this image that's at least as large as this upscale would be. */
+async function findUpscaledCopy(ctx: PluginContext, mediaId: string, minPixels: number): Promise<string | null> {
+  for (const { copyId } of await findCopies(ctx, mediaId)) {
+    const copy = await ctx.media?.get(copyId);
+    if (copy?.width && copy.height && copy.width * copy.height >= minPixels * MIN_COPY_AREA_RATIO) return copy.filename;
+  }
+  return null;
+}
+
+// Same tolerance as isExpectedOutput: the upscaler may round dimensions slightly.
+const MIN_COPY_AREA_RATIO = 0.9;
+
+/**
+ * Copies made before the plugin linked them to their originals, found by name and shape:
+ * "<name>-upscaled.webp|png", or "<name>.webp" (the older naming) made from a non-WebP "<name>.<ext>".
+ * The name must point to exactly one original, and the copy must be newer, an upscale's worth larger,
+ * and the same aspect ratio. Generic names like "image1.png" repeat hundreds of times, so they never match.
+ */
+export async function findUnlinkedCopies(): Promise<Array<{ originalId: string; copyId: string }>> {
+  const minArea = MIN_SCALE * MIN_SCALE * MIN_OUTPUT_AREA_RATIO;
+  const { rows } = await sql<{ original_id: string; copy_id: string }>`
+    WITH m AS (
+      SELECT id, regexp_replace(filename, '\\.[^.]*$', '') AS base, mime_type, width::float8 AS w, height::float8 AS h, created_at
+      FROM media
+      WHERE status = 'ready' AND mime_type LIKE 'image/%' AND width > 0 AND height > 0
+        AND filename !~ ${ARCHIVED_ORIGINAL_SQL_PATTERN}
+    ),
+    named_originals AS (
+      SELECT base, min(id) AS id FROM m WHERE base !~ '-upscaled$' GROUP BY base HAVING count(*) = 1
+    ),
+    non_webp_originals AS (
+      SELECT base, min(id) AS id FROM m WHERE mime_type <> 'image/webp' GROUP BY base HAVING count(*) = 1
+    ),
+    candidates AS (
+      SELECT n.id AS original_id, c.id AS copy_id FROM m c JOIN named_originals n ON c.base = n.base || '-upscaled'
+      WHERE c.mime_type IN ('image/webp', 'image/png')
+      UNION
+      SELECT n.id, c.id FROM m c JOIN non_webp_originals n ON c.base = n.base WHERE c.mime_type = 'image/webp'
+    )
+    SELECT p.original_id, p.copy_id
+    FROM candidates p JOIN m o ON o.id = p.original_id JOIN m c ON c.id = p.copy_id
+    WHERE c.created_at >= o.created_at
+      AND c.w * c.h >= o.w * o.h * ${minArea}
+      AND abs(c.w / c.h - o.w / o.h) <= (o.w / o.h) * ${MAX_ASPECT_DRIFT}
+      AND NOT EXISTS (
+        SELECT 1 FROM _plugin_storage s WHERE s.plugin_id = ${PLUGIN_ID} AND s.collection = ${COPIES_COLLECTION} AND s.id = c.id
+      )
+  `.execute(getDb());
+  return rows.map((row) => ({ originalId: row.original_id, copyId: row.copy_id }));
+}
+
+/** Deletes only after a full usage scan finds nothing, and returns that usage either way. */
+export async function deleteMediaIfUnused(ctx: PluginContext, mediaId: string): Promise<{ deleted: boolean; usage: MediaUsage }> {
+  const usage = await findMediaUsage(mediaId);
+  if (isInUse(usage)) return { deleted: false, usage };
+  const deleted = await requireMediaWrite(ctx).delete(mediaId);
+  if (deleted) {
+    await forgetMedia(ctx, mediaId).catch((error: unknown) =>
+      ctx.log.warn("image_upscale_forget_copy_failed", { mediaId, ...errorFields(error) }),
+    );
+  }
+  return { deleted, usage };
+}
+
+/** Re-checks usage right before deleting, since content can change while the model runs. */
+export async function deleteIfUnused(ctx: PluginContext, mediaId: string): Promise<boolean> {
+  try {
+    const { deleted, usage } = await deleteMediaIfUnused(ctx, mediaId);
+    if (isInUse(usage)) ctx.log.warn("image_upscale_original_kept_in_use", { mediaId });
+    return deleted;
+  } catch (error) {
+    ctx.log.warn("image_upscale_delete_original_failed", { mediaId, ...errorFields(error) });
+    return false;
+  }
+}
+
+const REACHABILITY_TIMEOUT_MS = 8000;
+const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Cloudflare Images fetches the source by URL, so upscaling fails when the site's images aren't
+ * public (Cloudflare Access on staging and previews, or local dev). Asks the resizer for a tiny
+ * rendition of one image to find out. Null when there's no image to try.
+ */
+export async function checkImagesReachable(ctx: PluginContext): Promise<boolean | null> {
+  const { rows } = await sql<{ storage_key: string }>`
+    SELECT storage_key FROM media
+    WHERE status = 'ready' AND mime_type IN ('image/png', 'image/jpeg', 'image/webp')
+    ORDER BY created_at DESC LIMIT 1
+  `.execute(getDb());
+  const storageKey = rows[0]?.storage_key;
+  if (!storageKey) return null;
+  const url = ctx.url(mediaFileUrl(storageKey));
+  if (LOCAL_HOSTNAMES.has(new URL(url).hostname)) return false;
+  try {
+    const response = await fetch(url, {
+      headers: { Accept: "image/webp" },
+      cf: { image: { width: 32, format: "webp" } },
+      signal: AbortSignal.timeout(REACHABILITY_TIMEOUT_MS),
+    });
+    await response.body?.cancel();
+    const failed = (response.headers.get("cf-resized") ?? "").includes("err=");
+    return response.ok && !failed && (response.headers.get("content-type") ?? "").startsWith("image/");
+  } catch {
+    return false;
+  }
+}
+
+export interface UpscaleOptions {
+  deleteOriginal: boolean;
+  settings: UpscaleSettings;
+  /** Throw MediaInUseError instead of creating a new copy when content already uses the image. */
+  skipIfInUse?: boolean;
+  /** Throw UpscaledCopyExistsError instead of copying a used image that already has an upscaled copy. */
+  skipIfCopyExists?: boolean;
+}
+
+export interface UpscaleResult {
+  mode: UpscaleMode;
+  mediaId: string;
+  originalMediaId: string;
+  width: number | null;
+  height: number | null;
+  /** URL of the upscaled file. */
+  fileUrl: string;
+  originalDeleted: boolean;
+  /** The original file's media item now (the "(original)" item after a replace), or null once deleted. */
+  original: MediaPreview | null;
+  upscaled: MediaPreview;
+  /** Where the original was used when the upscale started. */
+  usage: MediaUsage;
+}
+
+async function runPrunaUpscale(
+  media: MediaWriteAccess,
+  mediaId: string,
+  targetMegapixels: number,
+  settings: UpscaleSettings,
+): Promise<ArrayBuffer> {
+  const original = await media.readBytes(mediaId, { maxBytes: MAX_INPUT_BYTES });
+  return runUpscaleModel(await getAi(), {
+    bytes: original.bytes,
+    mimeType: original.mimeType,
+    targetMegapixels,
+    outputFormat: settings.outputFormat,
+    enhanceDetails: settings.enhanceDetails,
+  });
+}
+
+export async function upscaleMedia(ctx: PluginContext, mediaId: string, options: UpscaleOptions): Promise<UpscaleResult> {
+  const media = requireMediaWrite(ctx);
+  const item = await media.get(mediaId);
+  if (!item) throw new UpscaleError(`Media item not found: ${mediaId}`);
+
+  const plan = planUpscale(item, options.settings.targetMegapixels);
+  if (!plan.upscale || !item.width || !item.height)
+    throw new UpscaleError(SKIP_REASON_LABELS[plan.upscale ? "missing-dimensions" : plan.reason]);
+  // Checked for every upscaler: AI upscalers generally work on colour only.
+  if (mightHaveTransparency(item.mimeType)) {
+    if (await isKnownTransparent(ctx, mediaId)) throw new TransparentImageError(SKIP_REASON_LABELS["has-transparency"]);
+    const { bytes } = await media.readBytes(mediaId, { maxBytes: MAX_INPUT_BYTES });
+    if (hasTransparency(bytes)) {
+      await rememberTransparent(ctx, mediaId);
+      throw new TransparentImageError(SKIP_REASON_LABELS["has-transparency"]);
+    }
+  }
+  // Content that already uses the image points at the original file, so an in-place swap would
+  // leave it on an "(original)" item that looks unused. Those images get a new media item instead.
+  const usage = await findMediaUsage(mediaId);
+  const inUse = isInUse(usage);
+  if (inUse && options.skipIfInUse) throw new MediaInUseError("This image is already used in content");
+  const mode: UpscaleMode = inUse ? "new" : "replace";
+  const format = effectiveOutputFormat(options.settings);
+  // Only copies can repeat: a replaced image is at target afterwards, so planUpscale skips it.
+  const copyName = outputFilename(item.filename, format);
+  if (inUse && options.skipIfCopyExists) {
+    const existing = await findUpscaledCopy(ctx, mediaId, plan.outputWidth * plan.outputHeight);
+    if (existing) throw new UpscaledCopyExistsError(`An upscaled copy already exists (${existing}).`);
+  }
+
+  const db = getDb();
+  const originalKey = await getStorageKey(db, mediaId);
+  if (!originalKey) throw new UpscaleError(`Media item not found: ${mediaId}`);
+  const upscaled =
+    options.settings.upscaler === "cloudflare-images"
+      ? await upscaleWithCloudflareImages({
+          sourceUrl: ctx.url(mediaFileUrl(originalKey)),
+          width: plan.outputWidth,
+          height: plan.outputHeight,
+        })
+      : await runPrunaUpscale(media, mediaId, plan.targetMegapixels, options.settings);
+
+  const uploaded = await media.upload(copyName, OUTPUT_MIME_TYPES[format], upscaled);
+
+  const output = await media.get(uploaded.mediaId);
+  if (!isExpectedOutput({ width: item.width, height: item.height }, plan, output ?? null)) {
+    await discardUpload(ctx, db, uploaded.mediaId, uploaded.storageKey);
+    throw new UpscaleError(
+      `The upscaler returned ${output?.width ?? "?"}×${output?.height ?? "?"} instead of about ${plan.outputWidth}×${plan.outputHeight}`,
+    );
+  }
+
+  let resultId = uploaded.mediaId;
+  let originalMediaId = mediaId;
+  if (mode === "replace") {
+    try {
+      await swapMediaFiles(db, {
+        originalId: mediaId,
+        originalKey,
+        archiveId: uploaded.mediaId,
+        upscaledKey: uploaded.storageKey,
+        archivedFilename: archivedOriginalFilename(item.filename),
+      });
+    } catch (error) {
+      await discardUpload(ctx, db, uploaded.mediaId, uploaded.storageKey);
+      throw error;
+    }
+    // Site settings cache resolved media URLs (logo, favicon, default OG image).
+    invalidateObjectCache(CacheNamespace.SETTINGS);
+    resultId = mediaId;
+    originalMediaId = uploaded.mediaId;
+  }
+
+  // Nothing below throws, so a queue retry never repeats a finished upscale.
+  const originalDeleted = options.deleteOriginal ? await deleteIfUnused(ctx, originalMediaId) : false;
+  if (!originalDeleted) {
+    await recordCopy(ctx, originalMediaId, resultId).catch((error: unknown) =>
+      ctx.log.warn("image_upscale_record_copy_failed", { mediaId, resultId, ...errorFields(error) }),
+    );
+  }
+  ctx.log.info("image_upscale_completed", { mediaId, resultId, mode, originalDeleted });
+  const upscaledPreview: MediaPreview = {
+    id: resultId,
+    filename: copyName,
+    fileUrl: mediaFileUrl(uploaded.storageKey),
+    mimeType: OUTPUT_MIME_TYPES[format],
+    width: output?.width ?? null,
+    height: output?.height ?? null,
+  };
+  return {
+    mode,
+    mediaId: resultId,
+    originalMediaId,
+    width: upscaledPreview.width,
+    height: upscaledPreview.height,
+    fileUrl: upscaledPreview.fileUrl,
+    originalDeleted,
+    original: originalDeleted
+      ? null
+      : {
+          id: originalMediaId,
+          filename: mode === "replace" ? archivedOriginalFilename(item.filename) : item.filename,
+          fileUrl: mediaFileUrl(originalKey),
+          mimeType: item.mimeType,
+          width: item.width,
+          height: item.height,
+        },
+    upscaled: upscaledPreview,
+    usage,
+  };
+}

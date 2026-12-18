@@ -1,0 +1,79 @@
+{
+  "name": "emdash-plugin-image-upscale",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native EmDash plugin that upscales small media-library images with Cloudflare Images AI upscaling, swaps the copies into posts and cleans up originals nothing uses.",
+  "license": "UNLICENSED",
+  "author": "Diogo Carneiro",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/diogoascarneiro/emdash-plugin-image-upscale.git"
+  },
+  "keywords": [
+    "emdash",
+    "emdash-plugin",
+    "image",
+    "upscale",
+    "cloudflare-images"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "import": "./dist/index.mjs"
+    },
+    "./plugin": {
+      "types": "./dist/plugin.d.mts",
+      "import": "./dist/plugin.mjs"
+    },
+    "./admin": {
+      "types": "./dist/admin.d.mts",
+      "import": "./dist/admin.mjs"
+    },
+    "./queue": {
+      "types": "./dist/queue.d.mts",
+      "import": "./dist/queue.mjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "prepack": "pnpm build"
+  },
+  "dependencies": {
+    "upng-js": "^2.1.0"
+  },
+  "peerDependencies": {
+    "@cloudflare/kumo": "^2.19.0",
+    "@phosphor-icons/react": "^2.1.0",
+    "astro": ">=7.0.0",
+    "emdash": ">=1.8.0 <1.9.0",
+    "kysely": ">=0.28.0",
+    "react": "^18.0.0 || ^19.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/kumo": "2.19.0",
+    "@cloudflare/workers-types": "^4.20260305.1",
+    "@phosphor-icons/react": "2.1.10",
+    "@types/node": "26.1.2",
+    "@types/react": "19.2.17",
+    "@types/upng-js": "2.1.5",
+    "astro": "7.3.2",
+    "emdash": "1.8.0",
+    "kysely": "0.29.2",
+    "prettier": "3.9.10",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "tsdown": "0.23.10",
+    "typescript": "^5.9.3",
+    "vitest": "4.1.10"
+  },
+  "packageManager": "pnpm@12.4.2"
+}
