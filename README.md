@@ -59,8 +59,6 @@ plugin explains error `2049` (gateway not authenticated) and `2021` (no credits)
 
 ## Install
 
-> Not published to npm yet. Until it is, install a packed tarball (see [Development](#development)).
-
 ```sh
 pnpm add emdash-plugin-image-upscale
 ```
