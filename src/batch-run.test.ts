@@ -29,11 +29,19 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const plan = (createdAt: number): BrowserRunPlan => ({
   selection: { images: [{ id: "m1", filename: "a.png" }] },
   deleteOriginals: false,
+  allowTransparent: false,
   label: "1 selected image",
   createdAt,
 });
 
 describe("browser run plans", () => {
+  it("reads a plan saved before the transparency option as skipping transparent images", () => {
+    const storage = fakeStorage();
+    const { allowTransparent: _omitted, ...older } = plan(1000);
+    storage.setItem("image-upscale:batch-run:old", JSON.stringify(older));
+    expect(readBrowserRun("old", storage)).toMatchObject({ allowTransparent: false });
+  });
+
   it("round-trips a saved plan and returns null for unknown or corrupt ids", () => {
     const storage = fakeStorage();
     const id = saveBrowserRun(plan(1000), storage);
@@ -58,6 +66,7 @@ describe("browser run plans", () => {
     const valid = {
       selection: { matching: { search: "og", filter: "unused", sort: "oldest" } },
       deleteOriginals: true,
+      allowTransparent: true,
       label: "All 3 unused images",
       createdAt: 5,
     };

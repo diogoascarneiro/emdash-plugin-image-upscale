@@ -8,6 +8,7 @@ import {
   MAX_IMAGES_AT_A_TIME,
   MAX_TARGET_MEGAPIXELS,
   publicErrorMessage,
+  TRANSPARENT_IMAGE_CODE,
   UPSCALERS,
   USAGE_INDEX_FILTERS,
 } from "./plan";
@@ -28,6 +29,7 @@ import {
   listLibraryImages,
   upscaleMedia,
   AI_BINDING_MISSING,
+  TransparentImageError,
 } from "./upscale";
 
 export const LIBRARY_PAGE_SIZE = 25;
@@ -72,12 +74,18 @@ const upscaleSchema = z.object({
   mediaId: mediaIdSchema,
   targetMegapixels: targetSchema,
   deleteOriginal: z.boolean(),
+  /** Someone confirmed upscaling an image with transparent areas. */
+  allowTransparent: z.boolean().optional(),
 });
 
 const mcpUpscaleSchema = z.object({
   mediaId: mediaIdSchema,
   /** Defaults to the target in Settings. */
   targetMegapixels: targetSchema.optional(),
+  allowTransparent: z
+    .boolean()
+    .optional()
+    .describe("Upscale even if the image has transparent areas, which will probably turn black or a solid colour. Off by default."),
 });
 
 const mcpBatchStartSchema = z
@@ -183,11 +191,12 @@ export const routes: Record<string, PluginRoute> = {
   upscale: {
     input: upscaleSchema,
     handler: async (ctx) => {
-      const { mediaId, targetMegapixels, deleteOriginal } = upscaleSchema.parse(ctx.input);
+      const { mediaId, targetMegapixels, deleteOriginal, allowTransparent } = upscaleSchema.parse(ctx.input);
       const settings = { ...(await readSettings(ctx)), targetMegapixels };
       try {
-        return await upscaleMedia(ctx, mediaId, { deleteOriginal, settings });
+        return await upscaleMedia(ctx, mediaId, { deleteOriginal, settings, allowTransparent });
       } catch (error) {
+        if (error instanceof TransparentImageError) throw new PluginRouteError(TRANSPARENT_IMAGE_CODE, error.message, 409);
         ctx.log.error("image_upscale_failed", { mediaId, ...errorFields(error) });
         throw new PluginRouteError("UPSCALE_FAILED", publicErrorMessage(error), 400);
       }
@@ -253,9 +262,9 @@ export const routes: Record<string, PluginRoute> = {
     input: mcpUpscaleSchema,
     permission: "plugins:manage",
     handler: async (ctx) => {
-      const { mediaId, targetMegapixels } = mcpUpscaleSchema.parse(ctx.input);
+      const { mediaId, targetMegapixels, allowTransparent } = mcpUpscaleSchema.parse(ctx.input);
       const target = targetMegapixels ?? (await readSettings(ctx)).targetMegapixels;
-      return routes.upscale!.handler({ ...ctx, input: { mediaId, targetMegapixels: target, deleteOriginal: false } });
+      return routes.upscale!.handler({ ...ctx, input: { mediaId, targetMegapixels: target, deleteOriginal: false, allowTransparent } });
     },
   },
   "mcp/batch-start": {
@@ -279,13 +288,13 @@ export const mcpTools = {
   },
   upscale_image: {
     description:
-      "Upscales one image. Images used in content get a new upscaled copy and keep the original; unused images are replaced in place and the original is kept as a renamed copy. Takes 10–30 seconds.",
+      "Upscales one image. Images used in content get a new upscaled copy and keep the original; unused images are replaced in place and the original is kept as a renamed copy. Takes 10–30 seconds. Images with transparent areas are refused unless allowTransparent is true; ask the user first, because those areas will probably turn black or a solid colour.",
     route: "mcp/upscale",
     input: mcpUpscaleSchema,
   },
   start_batch: {
     description:
-      "Queues a server batch upscale, by media ids or by a find_images filter (filter is required), and returns the job. Needs the site's upscale queue. Never deletes originals.",
+      "Queues a server batch upscale, by media ids or by a find_images filter (filter is required), and returns the job. Needs the site's upscale queue. Never deletes originals. Images with transparent areas are skipped.",
     route: "mcp/batch-start",
     input: mcpBatchStartSchema,
   },

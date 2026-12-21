@@ -14,6 +14,7 @@ import {
   countLibraryImages,
   listLibraryImages,
   upscaleMedia,
+  TransparentImageError,
   type LibraryImage,
 } from "./upscale";
 import { recordCopies } from "./copies";
@@ -32,6 +33,7 @@ vi.mock("./upscale", () => ({
   countLibraryImages: vi.fn(),
   listLibraryImages: vi.fn(),
   upscaleMedia: vi.fn(),
+  TransparentImageError: class TransparentImageError extends Error {},
 }));
 
 vi.mock("./copies", () => ({ recordCopies: vi.fn() }));
@@ -133,13 +135,26 @@ describe("image upscale routes", () => {
   });
 
   it("keeps the text of an UpscaleError subclass", async () => {
-    class TransparentImageError extends UpscaleError {}
-    vi.mocked(upscaleMedia).mockRejectedValue(new TransparentImageError("The image has transparent areas."));
+    class CopyError extends UpscaleError {}
+    vi.mocked(upscaleMedia).mockRejectedValue(new CopyError("An upscaled copy already exists."));
     const request = routeContext({ mediaId: "A", targetMegapixels: 2, deleteOriginal: false });
     await expect(routes.upscale.handler(request)).rejects.toMatchObject({
       code: "UPSCALE_FAILED",
+      message: "An upscaled copy already exists.",
+    });
+  });
+
+  it("asks the admin to confirm a transparent image with its own error code, and passes the confirmation on", async () => {
+    vi.mocked(upscaleMedia).mockRejectedValueOnce(new TransparentImageError("The image has transparent areas."));
+    const request = routeContext({ mediaId: "A", targetMegapixels: 2, deleteOriginal: false });
+    await expect(routes.upscale.handler(request)).rejects.toMatchObject({
+      code: "TRANSPARENT_IMAGE",
       message: "The image has transparent areas.",
     });
+    expect(request.log.error).not.toHaveBeenCalled();
+    vi.mocked(upscaleMedia).mockResolvedValueOnce({} as never);
+    await routes.upscale.handler(routeContext({ mediaId: "A", targetMegapixels: 2, deleteOriginal: false, allowTransparent: true }));
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]).toMatchObject({ allowTransparent: true });
   });
 
   it("hides unexpected usage-check errors behind the generic message too", async () => {
@@ -449,6 +464,13 @@ describe("MCP tools", () => {
     ]);
   });
 
+  it("upscales a transparent image only when the agent passes allowTransparent", async () => {
+    const upscale = vi.spyOn(routes.upscale, "handler").mockResolvedValue({});
+    await routes["mcp/upscale"].handler(routeContext({ mediaId: "A", allowTransparent: true }, { targetMegapixels: "2" }));
+    expect(upscale.mock.lastCall?.[0].input).toMatchObject({ allowTransparent: true, deleteOriginal: false });
+    expect(mcpTools.upscale_image.input.shape.allowTransparent.description).toMatch(/black or a solid colour/);
+  });
+
   it("starts batches that keep originals, by ids or by filter", async () => {
     const start = vi.spyOn(routes["batch/start"], "handler").mockResolvedValue({});
     await routes["mcp/batch-start"].handler(routeContext({ mediaIds: ["A"], deleteOriginals: true }));
@@ -457,6 +479,12 @@ describe("MCP tools", () => {
       { selection: { mediaIds: ["A"] }, deleteOriginals: false },
       { selection: { matching: { filter: "candidates", search: "og", sort: "newest" } }, deleteOriginals: false },
     ]);
+  });
+
+  it("never lets an agent start a batch that includes transparent images", async () => {
+    const start = vi.spyOn(routes["batch/start"], "handler").mockResolvedValue({});
+    await routes["mcp/batch-start"].handler(routeContext({ mediaIds: ["A"], allowTransparent: true }));
+    expect(start.mock.lastCall?.[0].input).not.toHaveProperty("allowTransparent", true);
   });
 
   it("refuses a batch that doesn't say which images, so nothing runs on every image by accident", async () => {

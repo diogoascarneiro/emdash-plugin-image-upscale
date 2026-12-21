@@ -137,12 +137,10 @@ export interface UpscaleCandidate {
   width?: number | null;
   height?: number | null;
   size?: number | null;
-  /** Set once an upscale attempt found see-through pixels. */
-  transparent?: boolean;
 }
 
 export type SkipReason =
-  "unsupported-type" | "missing-dimensions" | "too-large-file" | "has-transparency" | "already-at-target" | "too-small" | "gain-too-small";
+  "unsupported-type" | "missing-dimensions" | "too-large-file" | "already-at-target" | "too-small" | "gain-too-small";
 
 export type UpscalePlan =
   | { upscale: false; reason: SkipReason }
@@ -152,7 +150,6 @@ export const SKIP_REASON_LABELS: Record<SkipReason, string> = {
   "unsupported-type": "Only PNG, JPEG and WebP images can be upscaled, and Topaz can't read WebP.",
   "missing-dimensions": "The image has no stored dimensions.",
   "too-large-file": "The file is larger than 10 MB.",
-  "has-transparency": "The image has transparent areas, which AI upscaling turns black.",
   "already-at-target": "The image already meets the target resolution.",
   "too-small": `Reaching 1 MP would need more than ${MAX_SCALE}× upscaling or exceed the upscaler's size limit.`,
   "gain-too-small": `The resolution gain would be under ${MIN_SCALE}×.`,
@@ -170,7 +167,6 @@ export function planUpscale(image: UpscaleCandidate, settingsTargetMegapixels: n
   const { width, height } = image;
   if (!width || !height) return { upscale: false, reason: "missing-dimensions" };
   if (image.size && image.size > MAX_INPUT_BYTES) return { upscale: false, reason: "too-large-file" };
-  if (image.transparent) return { upscale: false, reason: "has-transparency" };
 
   const inputPixels = width * height;
   const requestedMegapixels = clampTargetMegapixels(settingsTargetMegapixels);
@@ -266,6 +262,11 @@ export function archivedOriginalFilename(originalFilename: string): string {
   if (dotIndex <= 0) return `${originalFilename} (original)`;
   return `${originalFilename.slice(0, dotIndex)} (original)${originalFilename.slice(dotIndex)}`;
 }
+
+/** Transparent images are only upscaled when someone confirms it; this route error code asks the admin to. */
+export const TRANSPARENT_IMAGE_CODE = "TRANSPARENT_IMAGE";
+export const TRANSPARENT_IMAGE_MESSAGE =
+  "The image has transparent areas, which upscaling will probably fill in with black or a solid colour.";
 
 /** An error whose message is written for the people using the admin, so it can be shown to them as is. */
 export class UpscaleError extends Error {}

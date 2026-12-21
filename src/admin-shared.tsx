@@ -277,6 +277,9 @@ export function ImagesReachableBanner() {
   );
 }
 
+export const TRANSPARENCY_ADVICE =
+  "We recommend Topaz Gigapixel High Fidelity 3 for images with transparency, and even then the result may not be perfect.";
+
 /** Shown wherever an image can be deleted: the usage check reads current content and drafts, not older revisions. */
 export const REVISIONS_NOTE =
   "Older post revisions aren't checked. If an editor restores a revision that used a deleted image, the image shows as missing.";

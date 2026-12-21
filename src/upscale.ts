@@ -19,6 +19,7 @@ import {
   outputFilename,
   planUpscale,
   SKIP_REASON_LABELS,
+  TRANSPARENT_IMAGE_MESSAGE,
   UpscaleError,
   type ModelUpscaler,
   type Upscaler,
@@ -175,8 +176,7 @@ function upscaleCandidateFilter({ targetMegapixels, upscaler }: { targetMegapixe
     AND ${pixels} < ${targetMegapixels * 1_000_000}
     AND ${reachableMegapixels} >= 1
     AND ${reachableMegapixels} * 1000000 / NULLIF(${pixels}, 0) >= ${MIN_SCALE ** 2}
-    AND filename !~ ${ARCHIVED_ORIGINAL_SQL_PATTERN}
-    AND NOT ${IS_TRANSPARENT}`;
+    AND filename !~ ${ARCHIVED_ORIGINAL_SQL_PATTERN}`;
 }
 
 // Mirrors isArchivedOriginal: kept originals are below target by definition, so they'd crowd the candidate list.
@@ -696,6 +696,8 @@ export interface UpscaleOptions {
   skipIfInUse?: boolean;
   /** Throw UpscaledCopyExistsError instead of copying a used image that already has an upscaled copy. */
   skipIfCopyExists?: boolean;
+  /** Upscale an image with transparent areas instead of throwing TransparentImageError; someone confirmed it. */
+  allowTransparent?: boolean;
 }
 
 export interface UpscaleResult {
@@ -742,13 +744,14 @@ export async function upscaleMedia(ctx: PluginContext, mediaId: string, options:
   const plan = planUpscale(item, options.settings.targetMegapixels, options.settings.upscaler);
   if (!plan.upscale || !item.width || !item.height)
     throw new UpscaleError(SKIP_REASON_LABELS[plan.upscale ? "missing-dimensions" : plan.reason]);
-  // Checked for every upscaler: AI upscalers generally work on colour only.
+  // Checked for every upscaler: AI upscalers generally work on colour only. The file is read even when
+  // transparency is allowed, because animated and unreadable PNGs are refused either way.
   if (mightHaveTransparency(item.mimeType)) {
-    if (await isKnownTransparent(ctx, mediaId)) throw new TransparentImageError(SKIP_REASON_LABELS["has-transparency"]);
+    if (!options.allowTransparent && (await isKnownTransparent(ctx, mediaId))) throw new TransparentImageError(TRANSPARENT_IMAGE_MESSAGE);
     const { bytes } = await media.readBytes(mediaId, { maxBytes: MAX_INPUT_BYTES });
     if (hasTransparency(bytes)) {
       await rememberTransparent(ctx, mediaId);
-      throw new TransparentImageError(SKIP_REASON_LABELS["has-transparency"]);
+      if (!options.allowTransparent) throw new TransparentImageError(TRANSPARENT_IMAGE_MESSAGE);
     }
   }
   // Content that already uses the image points at the original file, so an in-place swap would

@@ -1,4 +1,4 @@
-import { apiFetch, parseApiResponse } from "emdash/plugin-utils";
+import { apiFetch, isRecord, parseApiResponse } from "emdash/plugin-utils";
 import type { ReplaceApi, ReplacementMedia, VersionedContent } from "./replace";
 import type { MediaUsage } from "./upscale";
 
@@ -6,13 +6,31 @@ const API_BASE = "/_emdash/api/plugins/image-upscale";
 // Matches the usage route's cap; replacing needs every post that uses the image.
 const REPLACE_USAGE_ENTRIES = 500;
 
+/** A plugin route's error, with the code the route set (PluginRouteError), so the admin can react to specific ones. */
+export class RouteError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | null,
+  ) {
+    super(message);
+  }
+}
+
 export async function callRoute<T>(route: string, body?: unknown): Promise<T> {
   const response = await apiFetch(`${API_BASE}/${route}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body ?? {}),
   });
-  return parseApiResponse<T>(response, "The image upscale plugin request failed");
+  if (!response.ok) {
+    const failure: unknown = await response.json().catch(() => null);
+    const error = isRecord(failure) && isRecord(failure.error) ? failure.error : {};
+    throw new RouteError(
+      typeof error.message === "string" ? error.message : "The image upscale plugin request failed",
+      typeof error.code === "string" ? error.code : null,
+    );
+  }
+  return parseApiResponse<T>(response);
 }
 
 export function errorMessage(error: unknown): string {

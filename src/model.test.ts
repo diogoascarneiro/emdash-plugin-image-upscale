@@ -111,5 +111,7 @@ describe("runUpscaleModel", () => {
     await expect(runUpscaleModel(ai, { ...baseRequest, upscaler: "topaz-standard-2" })).rejects.toThrow(
       /"default" gateway needs authentication/,
     );
+    ai.run.mockRejectedValueOnce(new Error("7007: This request is not eligible for unified billing and has no provider credentials"));
+    await expect(runUpscaleModel(ai, { ...baseRequest, upscaler: "recraft-crisp" })).rejects.toThrow(/error 7007\).*unified billing/);
   });
 });

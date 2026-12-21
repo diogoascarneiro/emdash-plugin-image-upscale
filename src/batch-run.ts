@@ -10,6 +10,8 @@ export interface BatchImage {
 export interface BrowserRunPlan {
   selection: { images: BatchImage[] } | { matching: LibraryFilter };
   deleteOriginals: boolean;
+  /** Also upscale images with transparent areas, instead of skipping them. */
+  allowTransparent: boolean;
   label: string;
   createdAt: number;
 }
@@ -43,7 +45,7 @@ function readStoredPlan(raw: string | null): BrowserRunPlan | null {
     if (!isRecord(plan) || !isSelection(plan.selection)) return null;
     const { deleteOriginals, label, createdAt } = plan;
     if (typeof deleteOriginals !== "boolean" || typeof label !== "string" || typeof createdAt !== "number") return null;
-    return { selection: plan.selection, deleteOriginals, label, createdAt };
+    return { selection: plan.selection, deleteOriginals, allowTransparent: plan.allowTransparent === true, label, createdAt };
   } catch {
     return null;
   }

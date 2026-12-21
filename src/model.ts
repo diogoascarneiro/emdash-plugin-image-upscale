@@ -86,8 +86,9 @@ export async function decodeOutputImage(image: string, model: string, fetchImage
   return readCappedBody(response, model);
 }
 
-// Third-party models bill through AI Gateway unified billing: 2049 = gateway not authenticated, 2021 = no credits.
-const GATEWAY_BILLING_ERROR = /\b(2049|2021)\b/;
+// Third-party models bill through AI Gateway unified billing: 2049 = gateway not authenticated, 2021 = no credits,
+// 7007 = the account can't use unified billing.
+const GATEWAY_BILLING_ERROR = /\b(2049|2021|7007)\b/;
 
 export async function runUpscaleModel(ai: AiBinding, request: UpscaleRequest): Promise<ArrayBuffer> {
   const model = UPSCALE_MODELS[request.upscaler];
@@ -102,7 +103,7 @@ export async function runUpscaleModel(ai: AiBinding, request: UpscaleRequest): P
     if (!billingError) throw error;
     throw new UpscaleError(
       `Workers AI rejected the request (error ${billingError[1]}). ${model} is billed through AI Gateway unified billing: ` +
-        `the "${request.gateway}" gateway needs authentication turned on and AI Gateway credits on the account.`,
+        `the "${request.gateway}" gateway needs authentication turned on, and the account needs unified billing with AI Gateway credits.`,
       { cause: error },
     );
   }

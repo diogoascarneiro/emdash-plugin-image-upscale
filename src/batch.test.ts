@@ -262,6 +262,33 @@ describe("batch/item", () => {
     ]);
   });
 
+  it("skips transparent images unless the job was started with allowTransparent, which retries keep", async () => {
+    const { call, consume, jobs } = setup({ m1: png("m1") });
+    vi.mocked(upscaleMedia).mockResolvedValue(upscaled);
+    await consume("batch/item", { jobId: await startJob(call), mediaId: "m1" });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]).toMatchObject({ allowTransparent: false });
+
+    const job = await call("batch/start", { selection: { mediaIds: ["m1"] }, deleteOriginals: false, allowTransparent: true });
+    expect(job).toMatchObject({ allowTransparent: true });
+    await consume("batch/item", { jobId: job.id, mediaId: "m1" });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]).toMatchObject({ allowTransparent: true });
+
+    // A job stored before the option existed reads as skipping them.
+    const { allowTransparent: _omitted, ...older } = (await jobs.get(job.id)) as Record<string, unknown>;
+    await jobs.put("old-job", older);
+    await consume("batch/item", { jobId: "old-job", mediaId: "m1" });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]).toMatchObject({ allowTransparent: false });
+  });
+
+  it("batch/upscale-one passes allowTransparent on, and defaults it to false", async () => {
+    const { call } = setup({ m1: png("m1") });
+    vi.mocked(upscaleMedia).mockResolvedValue(upscaled);
+    await call("batch/upscale-one", { mediaId: "m1", deleteOriginal: false });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]).toMatchObject({ allowTransparent: false });
+    await call("batch/upscale-one", { mediaId: "m1", deleteOriginal: false, allowTransparent: true });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]).toMatchObject({ allowTransparent: true });
+  });
+
   it("records replaced rows, with the deleted-original note", async () => {
     const { call, consume, results } = setup({ m1: png("m1") });
     vi.mocked(upscaleMedia).mockResolvedValue({ ...upscaled, mode: "replace", originalDeleted: true });

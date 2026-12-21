@@ -19,10 +19,6 @@ import {
 const png = (width: number, height: number) => ({ mimeType: "image/png", width, height, size: 1024 });
 
 describe("planUpscale", () => {
-  it("skips an image already found to be transparent", () => {
-    expect(planUpscale({ ...png(800, 450), transparent: true }, 2, "pruna")).toEqual({ upscale: false, reason: "has-transparency" });
-  });
-
   it.each([
     [800, 450, 2, 1886, 1061],
     [1200, 630, 2, 1952, 1025],

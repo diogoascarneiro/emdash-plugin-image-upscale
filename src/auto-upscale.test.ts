@@ -31,6 +31,15 @@ describe("runAutoUpscale", () => {
     expect(log.error).not.toHaveBeenCalled();
   });
 
+  it("never lets automatic upscaling touch transparent images", async () => {
+    vi.mocked(upscaleMedia).mockResolvedValue({ originalMediaId: "m1" } as never);
+    const { ctx } = setup();
+    await runAutoUpscale("m1", ctx);
+    const options = vi.mocked(upscaleMedia).mock.lastCall?.[2];
+    expect(options).toMatchObject({ skipIfInUse: true });
+    expect(options?.allowTransparent).toBeFalsy();
+  });
+
   it("logs an image already in use as skipped info", async () => {
     vi.mocked(upscaleMedia).mockRejectedValue(new MediaInUseError("in use"));
     const { ctx, log } = setup();

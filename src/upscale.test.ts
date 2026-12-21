@@ -483,6 +483,22 @@ describe("upscaleMedia with a transparent image", () => {
     expect(hasTransparency).not.toHaveBeenCalled();
   });
 
+  it("goes on with an image known to be transparent once someone confirmed it, still reading the file", async () => {
+    vi.mocked(hasTransparency).mockReturnValueOnce(true);
+    const { db, statements } = fakeDb(() => []);
+    requestContext.db = db;
+    const { ctx, readBytes } = mediaContext("image/png", {
+      storage: { transparent_images: { get: vi.fn(async () => ({ detectedAt: "2026-12-18" })), put: vi.fn() } },
+      log: { warn: vi.fn() },
+    });
+    await expect(upscaleMedia(ctx, "M1", { deleteOriginal: false, settings: DEFAULT_SETTINGS, allowTransparent: true })).rejects.toThrow(
+      "Media item not found",
+    );
+    // Read anyway: animated and unreadable PNGs are refused either way.
+    expect(readBytes).toHaveBeenCalledOnce();
+    expect(statements.length).toBeGreaterThan(0);
+  });
+
   it("still reports a skip when remembering the image fails", async () => {
     vi.mocked(hasTransparency).mockReturnValueOnce(true);
     const put = vi.fn(async () => {
@@ -640,6 +656,12 @@ describe("listLibraryImages candidate filter per upscaler", () => {
     const index = statements.findIndex((statement) => statement.includes("ORDER BY"));
     return { statement: statements[index]!, params: parameters[index]! };
   };
+
+  it("no longer excludes known-transparent images, but still reports which ones are", async () => {
+    const { statement } = await filterFor("pruna");
+    expect(statement).not.toContain("NOT EXISTS");
+    expect(statement).toMatch(/EXISTS \([^)]*_plugin_storage[^)]*\) AS transparent/s);
+  });
 
   it("leaves WebP out of Topaz's input types", async () => {
     const { statement, params } = await filterFor("topaz-standard-2");

@@ -20,7 +20,7 @@ import {
 import { ArrowLeftIcon, ArrowSquareOutIcon, CaretRightIcon, CheckCircleIcon, ImagesIcon } from "@phosphor-icons/react";
 import { apiFetch, parseApiResponse } from "emdash/plugin-utils";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "react";
-import { callRoute, editorUrl, errorMessage } from "./admin-api";
+import { callRoute, editorUrl, errorMessage, RouteError } from "./admin-api";
 import { runWithConcurrency } from "./pool";
 import { BatchBar, BatchJobsTab, BatchRunPage, useJobsOverview } from "./admin-batch";
 import { pluginPageUrl } from "./batch-run";
@@ -39,6 +39,7 @@ import {
   ImagesReachableBanner,
   MediaFigure,
   REVISIONS_NOTE,
+  TRANSPARENCY_ADVICE,
   SiteProvider,
   thumbnailUrl,
   UsedInList,
@@ -68,6 +69,8 @@ import {
   type UpscaleSettings,
   hasTypeFilter,
   isUpscaler,
+  TRANSPARENT_IMAGE_CODE,
+  TRANSPARENT_IMAGE_MESSAGE,
   UPSCALER_INFO,
   UPSCALERS,
 } from "./plan";
@@ -84,7 +87,6 @@ function skipBadgeLabel(reason: SkipReason, targetMegapixels: number): string {
     "unsupported-type": "Unsupported type",
     "missing-dimensions": "No dimensions",
     "too-large-file": "Over 10 MB",
-    "has-transparency": "Has transparency",
     "already-at-target": `Already ${targetMegapixels} MP+`,
     "too-small": "Too small",
     "gain-too-small": "Gain too small",
@@ -689,6 +691,13 @@ function LibraryTab({
                                   {formatMegapixels(image.width, image.height)} → {formatMegapixels(plan.outputWidth, plan.outputHeight)} ·{" "}
                                   {plan.scale.toFixed(1)}× larger
                                 </div>
+                                {image.transparent && (
+                                  <span onClick={stopRowClick} onKeyDown={stopRowClick}>
+                                    <Tooltip content={TRANSPARENT_IMAGE_MESSAGE}>
+                                      <Badge variant="secondary">Has transparency</Badge>
+                                    </Tooltip>
+                                  </span>
+                                )}
                               </>
                             ) : (
                               <>
@@ -915,8 +924,10 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
   const [keepOriginal, setKeepOriginal] = useState(true);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [pending, setPending] = useState(false);
+  // Known from an earlier check, or found when an upscale is refused; upscaling it then needs a confirmation.
+  const [transparent, setTransparent] = useState(image.transparent);
   const toasts = useKumoToastManager();
-  // A copy runs without a dialog, so the editor can leave the page while it's running.
+  // A copy runs without a dialog unless the image is known to be transparent, so the editor can leave the page while it's running.
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -948,7 +959,13 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
     setPending(true);
     setRunError(null);
     try {
-      const result = await callRoute<UpscaleResult>("upscale", { mediaId: image.id, targetMegapixels: target, deleteOriginal });
+      // Only the dialog runs a known-transparent image, so allowing it here means someone confirmed it.
+      const result = await callRoute<UpscaleResult>("upscale", {
+        mediaId: image.id,
+        targetMegapixels: target,
+        deleteOriginal,
+        allowTransparent: transparent,
+      });
       if (!mounted.current) {
         toasts.add({ title: `Saved an upscaled copy of ${image.filename}`, variant: "success" });
         return;
@@ -956,19 +973,38 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
       setConfirmOpen(false);
       onDone({ image, result, deleteRequested: deleteOriginal, expectedMode: replaces ? "replace" : "new" });
     } catch (err) {
-      if (!mounted.current) toasts.add({ title: `Couldn't upscale ${image.filename}`, description: errorMessage(err), variant: "error" });
-      else setRunError(errorMessage(err));
+      if (!mounted.current) {
+        const description =
+          err instanceof RouteError && err.code === TRANSPARENT_IMAGE_CODE
+            ? `${errorMessage(err)} Open the image again to confirm the upscale.`
+            : errorMessage(err);
+        toasts.add({ title: `Couldn't upscale ${image.filename}`, description, variant: "error" });
+      } else if (err instanceof RouteError && err.code === TRANSPARENT_IMAGE_CODE) {
+        setTransparent(true);
+        setConfirmOpen(true);
+      } else setRunError(errorMessage(err));
     } finally {
       if (mounted.current) setPending(false);
     }
-  }, [image, target, deleteOriginal, replaces, onDone, toasts]);
+  }, [image, target, deleteOriginal, replaces, transparent, onDone, toasts]);
 
-  const confirmTitle = deleteOriginal ? "Upscale and delete the original?" : "Replace this image with an upscaled copy?";
-  const outcomes = [
+  const confirmTitle = transparent
+    ? "Upscale an image with transparency?"
+    : deleteOriginal
+      ? "Upscale and delete the original?"
+      : "Replace this image with an upscaled copy?";
+  const replaceOutcomes = [
     "Same media item: id, alt text and caption are unchanged",
     deleteOriginal ? "The original file is permanently deleted" : `Original kept as "${archivedOriginalFilename(image.filename)}"`,
     ...(deleteOriginal ? [REVISIONS_NOTE] : []),
   ];
+  const outcomes = transparent
+    ? [
+        "This image has see-through areas, which will probably turn black or a solid colour",
+        TRANSPARENCY_ADVICE,
+        ...(replaces ? replaceOutcomes : ["It's used in content, so the upscale is saved as a new copy and the original isn't touched"]),
+      ]
+    : replaceOutcomes;
 
   return (
     <div className="grid gap-4">
@@ -1045,6 +1081,7 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
           {!plan.upscale && (
             <Banner variant="alert" title="This image won't be upscaled at this target" description={SKIP_REASON_LABELS[plan.reason]} />
           )}
+          {plan.upscale && transparent && <Banner variant="alert" title="Has transparent areas" description={TRANSPARENT_IMAGE_MESSAGE} />}
 
           <div className="border-t border-kumo-hairline pt-3 text-sm" aria-live="polite">
             {usageError ? (
@@ -1075,7 +1112,7 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
             )}
           </div>
 
-          {/* A copy changes nothing that exists, so it starts straight away; replacing in place asks first. */}
+          {/* A copy changes nothing that exists, so it starts straight away; replacing in place or a transparent image asks first. */}
           {runError && !confirmOpen && <Banner variant="error" title="Upscale failed" description={runError} />}
           <span className="sr-only" aria-live="polite">
             {pending && !confirmOpen ? "Upscaling…" : ""}
@@ -1085,7 +1122,7 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
               variant="primary"
               disabled={!plan.upscale || !usage}
               loading={pending && !confirmOpen}
-              onClick={() => (replaces ? setConfirmOpen(true) : void run())}
+              onClick={() => (replaces || transparent ? setConfirmOpen(true) : void run())}
             >
               {pending && !confirmOpen ? "Upscaling…" : "Upscale"}
             </Button>
@@ -1122,7 +1159,7 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
               Cancel
             </Button>
             <Button variant={deleteOriginal ? "destructive" : "primary"} loading={pending} onClick={run}>
-              {pending ? "Upscaling…" : deleteOriginal ? "Upscale and delete" : "Upscale"}
+              {pending ? "Upscaling…" : deleteOriginal ? "Upscale and delete" : transparent ? "Upscale anyway" : "Upscale"}
             </Button>
           </div>
         </Dialog>
@@ -1215,7 +1252,10 @@ function HowItWorks() {
           Cloudflare Images fetches each image from its public URL, so images behind Cloudflare Access can't be upscaled with it. The
           Workers AI upscalers read the file directly.
         </li>
-        <li>Images with transparent areas are skipped: AI upscaling turns them black. Animated PNGs are skipped too.</li>
+        <li>
+          Images with transparent areas ask for confirmation first: upscaling will probably fill those areas in. Batches skip them unless
+          you tick the option, and automatic upscaling always skips them. Animated PNGs are never upscaled.
+        </li>
         <li>
           Cloudflare Images saves WebP up to {CLOUDFLARE_WEBP_MAX_SIDE} px per side, so wide images stop there. Pruna and Topaz go up to{" "}
           {MAX_OUTPUT_SIDE} px. Recraft always upscales {MAX_SCALE}×, up to {UPSCALER_INFO["recraft-crisp"].maxOutputSide} px.

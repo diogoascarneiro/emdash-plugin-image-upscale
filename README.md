@@ -26,8 +26,11 @@ up originals nothing uses.
 - **MCP tools (optional).** `find_images`, `upscale_image`, `start_batch` and `batch_jobs` let agents find and upscale
   images. None of them delete anything. An admin enables MCP for the plugin in EmDash, and tokens need the `mcp:tools`
   scope.
-- **Safety.** Transparent and animated images are skipped (AI upscaling turns see-through areas black), output with the
-  wrong size or shape is thrown away, and the media swap only commits if nothing changed during the upscale.
+- **Safety.** Upscaling will probably fill see-through areas in with black or a solid colour, so images with
+  transparency are only upscaled after a confirmation: a dialog for one image, an opt-in for a batch, or
+  `allowTransparent` for the `upscale_image` MCP tool. Automatic upscaling always skips them, and animated images are
+  never upscaled. Output with the wrong size or shape is thrown away, and the media swap only commits if nothing changed
+  during the upscale.
 
 ## Requirements
 
@@ -61,8 +64,8 @@ out.
 | [Topaz Gigapixel Standard 2](https://developers.cloudflare.com/ai/models/topaz/gigapixel-standard-2/)           | PNG or JPEG, to the target, up to 4000 px. Can't read WebP originals           | $0.12            |
 | [Topaz Gigapixel High Fidelity 3](https://developers.cloudflare.com/ai/models/topaz/gigapixel-high-fidelity-3/) | PNG or JPEG, like Standard 2. Tuned for photos, and the slowest                | $0.12            |
 
-Prices were measured at a 2 MP target. The batch confirm shows an estimate before a batch starts. Every upscaler skips
-images with transparent areas: none of the models kept transparency reliably in testing.
+Prices were measured at a 2 MP target. The batch confirm shows an estimate before a batch starts. For images with
+transparent areas, Topaz Gigapixel High Fidelity 3 did best in testing, and even its results may not be perfect.
 
 **Cloudflare Images** downloads each image from its public URL, so `/_emdash/api/media/file/*` must not sit behind
 Cloudflare Access or similar, and the image must be served from the same zone. The plugin shows a warning when it can't
@@ -72,7 +75,8 @@ fetch an image without credentials.
 [unified billing](https://developers.cloudflare.com/ai-gateway/features/unified-billing/). Set the gateway in Settings
 (`default` unless you change it; AI Gateway creates a gateway named `default` on the first request). The gateway needs
 authentication on and Workers AI billing set to **Unified billing**, and the account needs AI Gateway credits. The
-plugin explains error `2049` (gateway not authenticated) and `2021` (no credits) when they happen.
+plugin explains error `2049` (gateway not authenticated), `2021` (no credits) and `7007` (the account can't use unified
+billing) when they happen.
 
 ## Install
 

@@ -24,6 +24,7 @@ import {
   MediaFigure,
   plural,
   REVISIONS_NOTE,
+  TRANSPARENCY_ADVICE,
   Thumbnail,
   useSite,
 } from "./admin-shared";
@@ -246,6 +247,7 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
   const toasts = useKumoToastManager();
   const [runner, setRunner] = useState<Runner>("browser");
   const [deleteOriginals, setDeleteOriginals] = useState(false);
+  const [allowTransparent, setAllowTransparent] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -257,6 +259,7 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
   const openConfirm = () => {
     setRunner("browser");
     setDeleteOriginals(false);
+    setAllowTransparent(false);
     setError(null);
     setConfirmOpen(true);
   };
@@ -267,6 +270,7 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
     const plan: BrowserRunPlan = {
       selection: matching ? { matching: matching.filter } : { images },
       deleteOriginals,
+      allowTransparent,
       label: matching ? label : pickedImagesLabel([...selection.values()], count),
       createdAt: Date.now(),
     };
@@ -293,6 +297,7 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
       const job = await callRoute<BatchJobView>("batch/start", {
         selection: matching ? { matching: matching.filter } : { mediaIds: [...selection.keys()] },
         deleteOriginals,
+        allowTransparent,
       });
       toasts.add({ title: `Queued ${plural(job.total, "image")}`, variant: "success" });
       setConfirmOpen(false);
@@ -368,6 +373,18 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
                 onCheckedChange={(checked) => setDeleteOriginals(checked)}
               />
               {deleteOriginals && <p className="text-sm text-kumo-subtle">{REVISIONS_NOTE}</p>}
+            </div>
+            <div className="grid gap-2">
+              <Checkbox
+                label="Also upscale images with transparent areas"
+                checked={allowTransparent}
+                onCheckedChange={(checked) => setAllowTransparent(checked)}
+              />
+              <p className="text-sm text-kumo-subtle">
+                {allowTransparent
+                  ? `Their see-through areas will probably turn black or a solid colour. ${TRANSPARENCY_ADVICE}`
+                  : "Off: they're skipped."}
+              </p>
             </div>
             {error && <Banner variant="error" title="Couldn't start the batch" description={error} />}
           </div>
@@ -532,6 +549,7 @@ function JobCard({ job, onChanged }: { job: BatchJobView; onChanged: () => void 
             {formatDateTime(job.createdAt)}
             {job.createdBy && ` · ${job.createdBy}`} · target {job.targetMegapixels} MP
             {job.deleteOriginals && " · deletes originals"}
+            {job.allowTransparent && " · includes transparent images"}
           </span>
         </div>
         <div className="flex gap-2">
@@ -727,7 +745,11 @@ export function BatchRunPage() {
         async (image) => {
           let result: BatchItemResult;
           try {
-            result = await callRoute<BatchItemResult>("batch/upscale-one", { mediaId: image.id, deleteOriginal: plan.deleteOriginals });
+            result = await callRoute<BatchItemResult>("batch/upscale-one", {
+              mediaId: image.id,
+              deleteOriginal: plan.deleteOriginals,
+              allowTransparent: plan.allowTransparent,
+            });
           } catch (err) {
             result = failedResult(image, errorMessage(err));
           }
@@ -830,6 +852,7 @@ export function BatchRunPage() {
             <p className="text-sm text-kumo-subtle tabular-nums">
               {done} of {images.length} done · {settings.imagesAtATime} at a time · target {settings.targetMegapixels} MP
               {plan.deleteOriginals && " · deletes originals of unused images"}
+              {plan.allowTransparent && " · includes transparent images"}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">

@@ -81,6 +81,8 @@ const storedJobSchema = z.object({
   label: z.string(),
   targetMegapixels: z.number(),
   deleteOriginals: z.boolean(),
+  /** Jobs from before this option skipped transparent images. */
+  allowTransparent: z.boolean().default(false),
   createdAt: z.string(),
   createdBy: z.string().nullable(),
   retryOf: z.string().nullable(),
@@ -155,7 +157,7 @@ export async function sendToQueue(messages: QueueMessage[]): Promise<void> {
 export async function upscaleBatchItem(
   ctx: PluginContext,
   mediaId: string,
-  options: { settings: UpscaleSettings; deleteOriginal: boolean },
+  options: { settings: UpscaleSettings; deleteOriginal: boolean; allowTransparent: boolean },
 ): Promise<BatchItemResult> {
   const item = await ctx.media?.get(mediaId);
   const result = (outcome: BatchOutcome, message: string | null, resultMediaId: string | null = null): BatchItemResult => ({
@@ -173,6 +175,7 @@ export async function upscaleBatchItem(
       deleteOriginal: options.deleteOriginal,
       settings: options.settings,
       skipIfCopyExists: true,
+      allowTransparent: options.allowTransparent,
     });
     return {
       ...result(
@@ -261,7 +264,7 @@ async function readJob(jobs: StorageCollection, jobId: string): Promise<StoredJo
 async function startJob(
   ctx: PluginContext & { user?: { email: string } },
   mediaIds: string[],
-  options: { label: string; targetMegapixels: number; deleteOriginals: boolean; retryOf: string | null },
+  options: { label: string; targetMegapixels: number; deleteOriginals: boolean; allowTransparent: boolean; retryOf: string | null },
 ): Promise<BatchJobView> {
   if (mediaIds.length === 0) throw PluginRouteError.badRequest("There are no images to upscale");
   const { jobs } = batchStorage(ctx);
@@ -272,6 +275,7 @@ async function startJob(
     label: options.label,
     targetMegapixels: options.targetMegapixels,
     deleteOriginals: options.deleteOriginals,
+    allowTransparent: options.allowTransparent,
     createdAt: new Date().toISOString(),
     createdBy: ctx.user?.email ?? null,
     retryOf: options.retryOf,
@@ -321,6 +325,7 @@ const startSchema = z.object({
     z.object({ matching: libraryFilterSchema }),
   ]),
   deleteOriginals: z.boolean(),
+  allowTransparent: z.boolean().default(false),
 });
 const jobIdSchema = z.object({ jobId: z.string().min(1).max(64) });
 const resultsSchema = z.object({
@@ -330,7 +335,7 @@ const resultsSchema = z.object({
 });
 const itemSchema = z.object({ jobId: z.string().min(1).max(64), mediaId: mediaIdSchema });
 const recordFailureSchema = itemSchema.extend({ message: z.string().max(1000) });
-const upscaleOneSchema = z.object({ mediaId: mediaIdSchema, deleteOriginal: z.boolean() });
+const upscaleOneSchema = z.object({ mediaId: mediaIdSchema, deleteOriginal: z.boolean(), allowTransparent: z.boolean().default(false) });
 
 /** Every image the library shows for this search and filter, up to MAX_BATCH_IMAGES. */
 async function listMatching(ctx: PluginContext, filter: LibraryFilter) {
@@ -400,8 +405,8 @@ export const batchRoutes: Record<string, PluginRoute> = {
   "batch/upscale-one": {
     input: upscaleOneSchema,
     handler: async (ctx) => {
-      const { mediaId, deleteOriginal } = upscaleOneSchema.parse(ctx.input);
-      return upscaleBatchItem(ctx, mediaId, { settings: await readSettings(ctx), deleteOriginal });
+      const { mediaId, deleteOriginal, allowTransparent } = upscaleOneSchema.parse(ctx.input);
+      return upscaleBatchItem(ctx, mediaId, { settings: await readSettings(ctx), deleteOriginal, allowTransparent });
     },
   },
   "batch/jobs": {
@@ -423,12 +428,18 @@ export const batchRoutes: Record<string, PluginRoute> = {
   "batch/start": {
     input: startSchema,
     handler: async (ctx) => {
-      const { selection, deleteOriginals } = startSchema.parse(ctx.input);
+      const { selection, deleteOriginals, allowTransparent } = startSchema.parse(ctx.input);
       if ("mediaIds" in selection) {
         const settings = await readSettings(ctx);
         const mediaIds = [...new Set(selection.mediaIds)];
         const label = await pickedLabel(ctx, mediaIds);
-        return startJob(ctx, mediaIds, { label, targetMegapixels: settings.targetMegapixels, deleteOriginals, retryOf: null });
+        return startJob(ctx, mediaIds, {
+          label,
+          targetMegapixels: settings.targetMegapixels,
+          deleteOriginals,
+          allowTransparent,
+          retryOf: null,
+        });
       }
       // The ids are listed now: upscaled images drop out of the candidate filter, which would shift any later paging.
       const { items, settings } = await listMatching(ctx, selection.matching);
@@ -436,7 +447,7 @@ export const batchRoutes: Record<string, PluginRoute> = {
       return startJob(
         ctx,
         items.map(({ id }) => id),
-        { label, targetMegapixels: settings.targetMegapixels, deleteOriginals, retryOf: null },
+        { label, targetMegapixels: settings.targetMegapixels, deleteOriginals, allowTransparent, retryOf: null },
       );
     },
   },
@@ -497,6 +508,7 @@ export const batchRoutes: Record<string, PluginRoute> = {
         label,
         targetMegapixels: job.targetMegapixels,
         deleteOriginals: job.deleteOriginals,
+        allowTransparent: job.allowTransparent,
         retryOf: jobId,
       });
     },
@@ -513,7 +525,11 @@ export const batchRoutes: Record<string, PluginRoute> = {
       // Cancelled or expired jobs, and duplicate deliveries, do nothing.
       if (!job || job.status === "cancelled" || (await results.exists(id))) return { ran: false };
       const settings = { ...(await readSettings(ctx)), targetMegapixels: job.targetMegapixels };
-      const result = await upscaleBatchItem(ctx, mediaId, { settings, deleteOriginal: job.deleteOriginals });
+      const result = await upscaleBatchItem(ctx, mediaId, {
+        settings,
+        deleteOriginal: job.deleteOriginals,
+        allowTransparent: job.allowTransparent,
+      });
       await saveResult(ctx, results, id, { ...result, jobId, updatedAt: new Date().toISOString() });
       return { ran: true, outcome: result.outcome };
     },
