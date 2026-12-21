@@ -9,6 +9,7 @@ import {
   USAGE_INDEX_FILTERS,
   type LibraryFilterName,
   type UpscaleSettings,
+  hasTypeFilter,
 } from "./plan";
 import { NAMED_IMAGES, pickedImagesLabel } from "./batch-run";
 import { readSettings } from "./settings";
@@ -338,7 +339,7 @@ async function listMatching(ctx: PluginContext, filter: LibraryFilter) {
   if (USAGE_INDEX_FILTERS.has(filter.filter) && !(await isUsageIndexComplete())) return { items: [], total: 0, settings };
   const page = await listLibraryImages({
     search: filter.search,
-    collection: filter.collection,
+    collection: hasTypeFilter(filter.filter) ? filter.collection : undefined,
     sort: filter.sort,
     page: 1,
     perPage: MAX_BATCH_IMAGES,
@@ -357,7 +358,7 @@ const MATCHING_KINDS: Record<LibraryFilterName, string> = {
 
 function matchingLabel(filter: LibraryFilter, count: number): string {
   const kind = MATCHING_KINDS[filter.filter];
-  return `All ${count} ${kind}${filter.collection ? ` in ${filter.collection}` : ""}${filter.search ? ` matching "${filter.search}"` : ""}`;
+  return `All ${count} ${kind}${filter.collection && hasTypeFilter(filter.filter) ? ` in ${filter.collection}` : ""}${filter.search ? ` matching "${filter.search}"` : ""}`;
 }
 
 /** Names the first picked images, falling back to the count when one can't be looked up. */

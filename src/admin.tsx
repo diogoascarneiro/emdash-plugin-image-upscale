@@ -66,6 +66,7 @@ import {
   type SkipReason,
   type Upscaler,
   type UpscaleSettings,
+  hasTypeFilter,
 } from "./plan";
 import type { LibraryImage, LibraryPage, LibrarySort, MediaPreview, MediaUsage, UpscaleResult } from "./upscale";
 import { findUsage, type ResolvedUsage, type UsageIndexResponse } from "./usage-index";
@@ -179,9 +180,9 @@ interface LibraryQuery {
   sort: LibrarySort;
 }
 
-/** The library route's input: the collection is left out when it's "all". */
+/** The library route's input: the collection is left out when it's "all" or the view has no type filter. */
 function libraryFilter({ search, collection, filter, sort }: LibraryQuery) {
-  return { search, filter, sort, ...(collection ? { collection } : {}) };
+  return { search, filter, sort, ...(collection && hasTypeFilter(filter) ? { collection } : {}) };
 }
 
 type LibraryResponse = LibraryPage & { perPage: number; usageIndexReady: boolean };
@@ -437,7 +438,7 @@ function LibraryTab({
             onChange={(event) => setSearchText(event.target.value)}
           />
         </div>
-        {site.collections.length > 1 && (
+        {site.collections.length > 1 && hasTypeFilter(filter) && (
           <Select
             aria-label="Content type"
             value={collection}
@@ -516,7 +517,7 @@ function LibraryTab({
           title={
             search
               ? `No images match "${search}"`
-              : collection
+              : collection && hasTypeFilter(filter)
                 ? `No images used in ${site.collectionLabel(collection) ?? collection}`
                 : EMPTY_TITLES[filter]
           }
@@ -710,9 +711,10 @@ function LibraryTab({
                           <Table.Cell className="whitespace-nowrap text-kumo-subtle">{formatDate(image.createdAt)}</Table.Cell>
                         </>
                       )}
+                      {/* The buttons' clicks reach the row, which opens the image. */}
                       <Table.Cell className="text-right">
                         {action === "replace" ? (
-                          <Button size="sm" variant="secondary" onClick={() => openImage(image)}>
+                          <Button size="sm" variant="secondary">
                             Replace…
                           </Button>
                         ) : plan.upscale && action === "upscale" ? (
@@ -721,19 +723,11 @@ function LibraryTab({
                             size="sm"
                             variant="secondary"
                             className="opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus:opacity-100"
-                            onClick={() => openImage(image)}
                           >
                             Upscale
                           </Button>
                         ) : (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            shape="square"
-                            icon={CaretRightIcon}
-                            aria-label={`View ${image.filename}`}
-                            onClick={() => openImage(image)}
-                          />
+                          <Button size="sm" variant="ghost" shape="square" icon={CaretRightIcon} aria-label={`View ${image.filename}`} />
                         )}
                       </Table.Cell>
                     </Table.Row>
@@ -1441,7 +1435,7 @@ export function urlSearch(view: LibraryView, query: LibraryQuery, imageId: strin
   const params = new URLSearchParams();
   if (query.filter !== VIEW_FILTERS[view][0]) params.set("filter", query.filter);
   if (query.search) params.set("q", query.search);
-  if (query.collection) params.set("type", query.collection);
+  if (query.collection && hasTypeFilter(query.filter)) params.set("type", query.collection);
   if (query.sort !== "newest") params.set("sort", query.sort);
   if (query.page > 1) params.set("page", String(query.page));
   if (imageId) params.set("image", imageId);
@@ -1459,6 +1453,29 @@ function onPage(view: LibraryView): boolean {
 
 // Marks history entries this page pushed, so its own Back button can pop them instead of adding another.
 const IMAGE_ENTRY = "imageUpscaleImage";
+
+interface HistoryWindow {
+  history: Pick<History, "state" | "pushState" | "replaceState" | "back">;
+  location: Pick<Location, "search">;
+}
+
+/**
+ * Puts an opened image in history. `replace` swaps it in the same entry, so Back still returns to the list.
+ * Opening the image that's already shown adds nothing, so a double call can't leave Back on the same image.
+ */
+export function showImageEntry(win: HistoryWindow, url: string, imageId: string, replace = false): void {
+  if (!replace && new URLSearchParams(win.location.search).get("image") === imageId) return;
+  const state = { ...win.history.state, [IMAGE_ENTRY]: replace ? win.history.state?.[IMAGE_ENTRY] : true };
+  if (replace) win.history.replaceState(state, "", url);
+  else win.history.pushState(state, "", url);
+}
+
+/** Goes Back when this page pushed the image's entry; false when there's none and the caller closes it in place. */
+export function leaveImageEntry(win: HistoryWindow): boolean {
+  if (!win.history.state?.[IMAGE_ENTRY]) return false;
+  win.history.back();
+  return true;
+}
 
 /** Opening an image pushes a history entry; the browser's Back returns to the list through popstate. */
 function useImageUrl(view: LibraryView) {
@@ -1482,19 +1499,15 @@ function useImageUrl(view: LibraryView) {
     if (url !== `${window.location.pathname}${window.location.search}${window.location.hash}`)
       window.history.replaceState(window.history.state, "", url);
   }, [view, query, imageId]);
-  /** `replace` swaps the open image in the same history entry, so Back still returns to the list. */
   const open = useCallback(
     (id: string, { replace = false } = {}) => {
-      const state = { ...window.history.state, [IMAGE_ENTRY]: replace ? window.history.state?.[IMAGE_ENTRY] : true };
-      if (replace) window.history.replaceState(state, "", urlFor(view, query, id));
-      else window.history.pushState(state, "", urlFor(view, query, id));
+      showImageEntry(window, urlFor(view, query, id), id, replace);
       setImageId(id);
     },
     [view, query],
   );
   const close = useCallback(() => {
-    if (window.history.state?.[IMAGE_ENTRY]) window.history.back();
-    else setImageId(null);
+    if (!leaveImageEntry(window)) setImageId(null);
   }, []);
   return { query, setQuery, imageId, open, close, href: (id: string) => urlFor(view, query, id) };
 }

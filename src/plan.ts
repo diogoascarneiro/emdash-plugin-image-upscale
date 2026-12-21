@@ -42,6 +42,10 @@ export function selectionAction(filter: LibraryFilterName): "upscale" | "replace
   if (CLEANUP_FILTERS.has(filter)) return "delete";
   return filter === "used-with-copy" ? "replace" : "upscale";
 }
+/** Unused images have no content to belong to, so the unused views have no content type filter. */
+export function hasTypeFilter(filter: LibraryFilterName): boolean {
+  return filter !== "unused" && filter !== "unused-with-copy";
+}
 /** Views that need EmDash's media usage index to know which images are unused. */
 export const USAGE_INDEX_FILTERS: ReadonlySet<LibraryFilterName> = new Set(["unused", "used-with-copy", "unused-with-copy"]);
 

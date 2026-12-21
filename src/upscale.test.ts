@@ -7,6 +7,7 @@ import { DEFAULT_SETTINGS, planUpscale, publicErrorMessage, UpscaleError } from 
 import { hasTransparency } from "./transparency";
 import { env as workersEnv } from "cloudflare:workers";
 import {
+  countLibraryImages,
   deleteMediaIfUnused,
   findLinkedFileKeys,
   findMediaUsage,
@@ -93,19 +94,23 @@ describe("listLibraryImages usage filter", () => {
     await listLibraryImages({ page: 1, perPage: 25, ...(usage ? { usage } : {}) });
     return statements.find((statement) => statement.includes("ORDER BY"))!;
   };
-  const NOT_IN_USAGE_INDEX = "media.id NOT IN (";
+  const USAGE_INDEX = "JOIN _emdash_media_usage_sources s ON s.source_key = u.source_key AND s.current_generation = u.generation";
 
   it("adds the not-in-use conditions as is for unused", async () => {
     const statement = await query("unused");
-    expect(statement).toContain("AND (media.id NOT IN (");
-    expect(statement).not.toContain("AND NOT (");
+    expect(statement).toContain("AND NOT EXISTS (SELECT 1 FROM (");
+    expect(statement).toContain(USAGE_INDEX);
+    expect(statement).toContain(`"_plugin_storage" t WHERE`);
+    // NOT IN, or a subquery under OR, re-runs the scan per image: minutes instead of seconds on a large site.
+    expect(statement).not.toContain("NOT IN");
+    expect(statement).not.toMatch(/\bOR\b/);
   });
 
   it("negates the same conditions for used", async () => {
     const statement = await query("used");
-    expect(statement).toContain("AND NOT (media.id NOT IN (");
-    expect(statement).toContain(NOT_IN_USAGE_INDEX);
-    expect(statement).toContain("_emdash_media_usage");
+    expect(statement).toContain("AND EXISTS (SELECT 1 FROM (");
+    expect(statement).not.toContain("NOT EXISTS");
+    expect(statement).toContain(USAGE_INDEX);
   });
 
   it("counts files content links to as used, from one scan of every content table", async () => {
@@ -120,13 +125,13 @@ describe("listLibraryImages usage filter", () => {
     expect(scans).toHaveLength(1);
     expect(scans[0]).toContain('"ec_posts"');
     expect(scans[0]).toContain('"ec_pages"');
-    expect(statements.find((statement) => statement.includes("ORDER BY"))).toContain("<> ALL(");
+    expect(statements.find((statement) => statement.includes("ORDER BY"))).toContain("unnest($");
   });
 
   it("adds no usage condition by default", async () => {
     const statement = await query();
-    expect(statement).not.toContain(NOT_IN_USAGE_INDEX);
-    expect(statement).not.toContain("AND NOT (");
+    expect(statement).not.toContain(USAGE_INDEX);
+    expect(statement).not.toContain(`"_plugin_storage" t WHERE`);
   });
 });
 
@@ -161,6 +166,83 @@ describe("listLibraryImages collection, ids and search", () => {
     expect(statement).toContain("s.content_slug ILIKE $");
     expect(statement).not.toContain("50%");
     expect(params.filter((param) => param === "%50\\%\\_off%")).toHaveLength(2);
+  });
+
+  describe("with content that only links to the file", () => {
+    const runWith = async (options: Partial<Parameters<typeof listLibraryImages>[0]>) => {
+      const { db, statements, parameters } = fakeDb((statement) => {
+        if (statement.includes("_emdash_collections")) return [{ slug: "posts" }, { slug: "pages" }];
+        return statement.includes("COUNT(*)") ? [{ total: 0 }] : [];
+      });
+      requestContext.db = db;
+      await listLibraryImages({ page: 1, perPage: 25, ...options });
+      const index = statements.findIndex((statement) => statement.includes("ORDER BY"));
+      return { statement: statements[index]!, params: parameters[index]! };
+    };
+
+    it("finds images by the slug of entries that link to them, published or in a draft", async () => {
+      const { statement, params } = await runWith({ search: "release-notes" });
+      expect(statement).toContain("ON k.key = left(m.storage_key, 26)");
+      expect(statement).not.toMatch(/\bOR\b/);
+      expect(statement).toContain('"ec_posts" t WHERE t.slug ILIKE $');
+      expect(statement).toContain('"ec_pages" t JOIN revisions r ON r.id = t.draft_revision_id WHERE t.slug ILIKE $');
+      expect(params.filter((param) => param === "%release-notes%").length).toBeGreaterThanOrEqual(3);
+    });
+
+    it("finds images a collection links to, scanning only that collection", async () => {
+      const { statement } = await runWith({ collection: "pages" });
+      expect(statement).toContain("s.collection_slug = $");
+      expect(statement).toContain('"ec_pages"');
+      expect(statement).not.toContain('"ec_posts"');
+    });
+
+    it("never builds a table name from a collection that doesn't exist", async () => {
+      const { statement } = await runWith({ collection: "nope" });
+      expect(statement).not.toContain('"ec_nope"');
+      expect(statement).toContain("WHERE FALSE");
+    });
+
+    it("finds used images of a collection, from the index and the links, in one EXISTS", async () => {
+      const { statement } = await runWith({ collection: "pages", usage: "used", linkedFileKeys: [] });
+      expect(statement).toContain("s.collection_slug = $");
+      expect(statement).toContain('"ec_pages"');
+      expect(statement).not.toContain("NOT EXISTS");
+      expect(statement).not.toContain("NOT IN");
+      expect(statement).not.toMatch(/\bOR\b/);
+    });
+
+    it("binds a search with wildcards escaped in the link scan too, never inline", async () => {
+      const { statement, params } = await runWith({ search: "50%_off" });
+      expect(statement).not.toContain("50%");
+      // filename, usage index, then one pattern per published and draft scan of each of the two collections
+      expect(params.filter((param) => param === "%50\\%\\_off%")).toHaveLength(2 + 4);
+    });
+
+    it("counts with the same filters as the page", async () => {
+      const { db, statements, parameters } = fakeDb((statement) => {
+        if (statement.includes("_emdash_collections")) return [{ slug: "posts" }, { slug: "pages" }];
+        return statement.includes("COUNT(*)") ? [{ total: "7" }] : [];
+      });
+      requestContext.db = db;
+      const options = { search: "og", collection: "pages", usage: "used" as const, linkedFileKeys: ["K1"] };
+      expect(await countLibraryImages(options)).toBe(7);
+      await listLibraryImages({ page: 1, perPage: 25, ...options });
+      const count = statements.findIndex((statement) => statement.includes("COUNT(*)"));
+      const list = statements.findIndex((statement) => statement.includes("ORDER BY"));
+      // The count's SQL after SELECT is the list's FROM and WHERE, up to the list's ORDER BY.
+      const scope = (statement: string) =>
+        statement.slice(statement.indexOf(" FROM "), statement.includes("ORDER BY") ? statement.indexOf("ORDER BY") : undefined).trim();
+      expect(count).toBeGreaterThan(-1);
+      expect(statements[count]).toContain('"ec_pages"');
+      expect(scope(statements[count]!)).toBe(scope(statements[list]!));
+      expect(parameters[count]).toEqual(parameters[list]);
+    });
+
+    it("ignores the collection in the unused views, where an image has no content", async () => {
+      const { statement } = await runWith({ collection: "pages", usage: "unused", linkedFileKeys: [] });
+      expect(statement).not.toContain("collection_slug");
+      expect(statement).not.toContain('"ec_pages"');
+    });
   });
 
   it("adds none of them when the options are absent", async () => {

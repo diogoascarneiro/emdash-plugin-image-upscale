@@ -164,6 +164,21 @@ describe("library/matching", () => {
 });
 
 describe("batch/start", () => {
+  it("ignores the content type for unused images, in both the selection and the job's label", async () => {
+    vi.mocked(isUsageIndexComplete).mockResolvedValue(true);
+    vi.mocked(listLibraryImages).mockResolvedValue({ items: [{ id: "m1", filename: "m1.png" }], total: 1 } as never);
+    const { call } = setup({});
+    const job = await call("batch/start", { selection: { matching: { filter: "unused", collection: "posts" } }, deleteOriginals: false });
+    expect(vi.mocked(listLibraryImages).mock.lastCall?.[0]).toMatchObject({ collection: undefined, usage: "unused" });
+    expect(job.label).toBe("All 1 unused images");
+    const used = await call("batch/start", {
+      selection: { matching: { filter: "used-with-copy", collection: "posts" } },
+      deleteOriginals: false,
+    });
+    expect(vi.mocked(listLibraryImages).mock.lastCall?.[0]).toMatchObject({ collection: "posts" });
+    expect(used.label).toBe("All 1 used images with an upscaled copy in posts");
+  });
+
   it("dedupes ids, stores a running job and queues one message per image in chunks of 100", async () => {
     const { call, jobs } = setup({});
     const ids = Array.from({ length: 250 }, (_, index) => `m${index}`);

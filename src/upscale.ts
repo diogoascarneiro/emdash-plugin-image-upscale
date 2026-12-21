@@ -131,7 +131,7 @@ export interface LibraryQuery {
   perPage: number;
   /** Matches the filename, or the slug of content that uses the image. */
   search?: string;
-  /** Only images used in this collection, per EmDash's media usage index. */
+  /** Only images this collection's entries use or link to; ignored by the unused views. */
   collection?: string;
   /** Only these media items. */
   ids?: readonly string[];
@@ -195,11 +195,6 @@ const LARGEST_COPY_JOIN = sql`LEFT JOIN LATERAL (
 // Media ids and storage keys start with a 26-character ULID, which is what these tables store or embed in URLs.
 const ULID_PATTERN = "[0-9A-HJKMNP-TV-Z]{26}";
 
-/**
- * Content comes from EmDash's usage index (current generation of each source, trashed entries
- * included, like the full scan). The other tables aren't indexed, so their ULIDs are collected once.
- * Uncorrelated NOT IN lists let Postgres hash each list once instead of checking per image.
- */
 /** Media ids current content uses, per EmDash's usage index, from the sources matching `where`. */
 function indexedUses(where: RawBuilder<unknown>): RawBuilder<unknown> {
   return sql`SELECT u.media_id FROM _emdash_media_usage u
@@ -207,21 +202,34 @@ function indexedUses(where: RawBuilder<unknown>): RawBuilder<unknown> {
       WHERE u.media_id IS NOT NULL AND ${where}`;
 }
 
-function unusedCondition(linkedFileKeys: readonly string[]): RawBuilder<unknown> {
+/** Ids of the media whose file key (the storage key's ULID) is one of `keys`, a query returning `key`. */
+function mediaWithKeyIn(keys: RawBuilder<unknown>): RawBuilder<unknown> {
+  return sql`SELECT m.id FROM media m JOIN (${keys}) k ON k.key = left(m.storage_key, 26)`;
+}
+
+/**
+ * Ids of every media item something uses. Content comes from EmDash's usage index (current generation
+ * of each source, trashed entries included, like the full scan), plus files content links to. The other
+ * tables aren't indexed, so their ULIDs are matched against both media ids and file keys.
+ */
+function usedMediaIds(linkedFileKeys: readonly string[]): RawBuilder<unknown> {
   const otherDocuments = sql.join(
     OTHER_REFERENCE_TABLES.map(([table, , where]) => sql`SELECT row_to_json(t)::text AS doc FROM ${otherTableRows(table, where)}`),
     sql` UNION ALL `,
   );
-  const otherTokens = sql`SELECT token[1] FROM (${otherDocuments}) d, regexp_matches(d.doc, ${ULID_PATTERN}, 'g') AS token`;
-  // NOT IN matches nothing if the list holds a NULL, hence the IS NOT NULL.
-  return sql`media.id NOT IN (
-      SELECT u.media_id FROM _emdash_media_usage u
-      JOIN _emdash_media_usage_sources s ON s.source_key = u.source_key AND s.current_generation = u.generation
-      WHERE u.media_id IS NOT NULL
-    )
-    AND media.id NOT IN (${otherTokens})
-    AND left(media.storage_key, 26) NOT IN (${otherTokens})
-    AND left(media.storage_key, 26) <> ALL(${[...linkedFileKeys]}::text[])`;
+  const otherTokens = sql`SELECT token[1] AS key FROM (${otherDocuments}) d, regexp_matches(d.doc, ${ULID_PATTERN}, 'g') AS token`;
+  return sql`${indexedUses(sql`TRUE`)}
+    UNION ALL SELECT m.id FROM media m JOIN (${otherTokens}) o ON o.key = m.id
+    UNION ALL ${mediaWithKeyIn(otherTokens)}
+    UNION ALL ${mediaWithKeyIn(sql`SELECT unnest(${[...linkedFileKeys]}::text[]) AS key`)}`;
+}
+
+/**
+ * Each filter is one EXISTS or NOT EXISTS over a set of ids, ANDed at the top: then Postgres joins once.
+ * Under OR, or as NOT IN, it re-runs the subquery (a content or table scan) per image: minutes on a large site.
+ */
+function idIn(ids: RawBuilder<unknown>): RawBuilder<unknown> {
+  return sql`EXISTS (SELECT 1 FROM (${ids}) found(id) WHERE found.id = media.id)`;
 }
 
 /**
@@ -230,20 +238,25 @@ function unusedCondition(linkedFileKeys: readonly string[]): RawBuilder<unknown>
  */
 export async function findLinkedFileKeys(): Promise<string[]> {
   const db = getDb();
-  const slugs = await contentCollectionSlugs(db);
-  if (slugs.length === 0) return [];
-  // Drafts too: an image linked only from an unpublished draft is still in use.
+  const { rows } = await sql<{ key: string }>`
+    SELECT DISTINCT key FROM (${linkedKeysIn(await contentCollectionSlugs(db), sql`TRUE`)}) linked`.execute(db);
+  return rows.map((row) => row.key);
+}
+
+/**
+ * The storage-key ULIDs that entries of `collections` matching `where` (on `t`) link to by URL. Drafts too:
+ * an image linked only from an unpublished draft is still in use. The slugs must be known collections.
+ */
+function linkedKeysIn(collections: readonly string[], where: RawBuilder<unknown>): RawBuilder<unknown> {
+  if (collections.length === 0) return sql`SELECT NULL::text AS key WHERE FALSE`;
   const documents = sql.join(
-    slugs.map(
-      (slug) => sql`SELECT row_to_json(t)::text AS doc FROM ${sql.table(`ec_${slug}`)} t
-        UNION ALL SELECT r.data FROM ${sql.table(`ec_${slug}`)} t JOIN revisions r ON r.id = t.draft_revision_id`,
+    collections.map(
+      (slug) => sql`SELECT row_to_json(t)::text AS doc FROM ${sql.table(`ec_${slug}`)} t WHERE ${where}
+        UNION ALL SELECT r.data FROM ${sql.table(`ec_${slug}`)} t JOIN revisions r ON r.id = t.draft_revision_id WHERE ${where}`,
     ),
     sql` UNION ALL `,
   );
-  const { rows } = await sql<{ key: string }>`
-    SELECT DISTINCT token[1] AS key FROM (${documents}) d, regexp_matches(d.doc, ${`/api/media/file/(${ULID_PATTERN})`}, 'g') AS token
-  `.execute(db);
-  return rows.map((row) => row.key);
+  return sql`SELECT token[1] AS key FROM (${documents}) d, regexp_matches(d.doc, ${`/api/media/file/(${ULID_PATTERN})`}, 'g') AS token`;
 }
 
 export interface SiteInfo {
@@ -294,24 +307,38 @@ async function contentCollectionSlugs(db: Kysely<unknown>): Promise<string[]> {
   return rows.map(({ slug }) => slug).filter((slug) => COLLECTION_SLUG_PATTERN.test(slug));
 }
 
+interface ScopeInputs {
+  linkedFileKeys: readonly string[];
+  /** Known content collections, for finding what entries link to; empty unless searching or filtering by one. */
+  collections: readonly string[];
+}
+
 /**
- * ctx.media.list() is cursor-only with no size filter or search, so numbered pages
- * and the filters read the media table directly.
+ * The FROM and WHERE shared by the library page and its counts. ctx.media.list() is cursor-only with
+ * no size filter or search, so numbered pages and the filters read the media table directly.
  */
-/** The FROM and WHERE shared by the library page and its counts. */
-function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">, linkedFileKeys: readonly string[]) {
+function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">, { linkedFileKeys, collections }: ScopeInputs) {
   const candidates = options.candidatesFor ? upscaleCandidateFilter(options.candidatesFor) : sql``;
+  const pattern = options.search ? likePattern(options.search) : "";
+  // A file key is its storage key's ULID; content that only links to a file isn't in EmDash's usage index.
   const search = options.search
-    ? sql`AND (filename ILIKE ${likePattern(options.search)} ESCAPE '\\'
-        OR media.id IN (${indexedUses(sql`s.content_slug ILIKE ${likePattern(options.search)} ESCAPE '\\'`)}))`
+    ? sql`AND ${idIn(sql`SELECT m.id FROM media m WHERE m.filename ILIKE ${pattern} ESCAPE '\\'
+        UNION ALL ${indexedUses(sql`s.content_slug ILIKE ${pattern} ESCAPE '\\'`)}
+        UNION ALL ${mediaWithKeyIn(linkedKeysIn(collections, sql`t.slug ILIKE ${pattern} ESCAPE '\\'`))}`)}`
     : sql``;
-  const collection = options.collection ? sql`AND media.id IN (${indexedUses(sql`s.collection_slug = ${options.collection}`)})` : sql``;
+  // Unused images have no content to belong to, so the unused views ignore the collection.
+  const known = options.collection && collections.includes(options.collection) ? [options.collection] : [];
+  const collection =
+    options.collection && options.usage !== "unused"
+      ? sql`AND ${idIn(sql`${indexedUses(sql`s.collection_slug = ${options.collection}`)}
+          UNION ALL ${mediaWithKeyIn(linkedKeysIn(known, sql`TRUE`))}`)}`
+      : sql``;
   const ids = options.ids ? sql`AND media.id = ANY(${[...options.ids]}::text[])` : sql``;
   const usage =
     options.usage === "unused"
-      ? sql`AND (${unusedCondition(linkedFileKeys)})`
+      ? sql`AND NOT ${idIn(usedMediaIds(linkedFileKeys))}`
       : options.usage === "used"
-        ? sql`AND NOT (${unusedCondition(linkedFileKeys)})`
+        ? sql`AND ${idIn(usedMediaIds(linkedFileKeys))}`
         : sql``;
   const withCopy = options.withCopyOnly ? sql`AND copy.copy_id IS NOT NULL` : sql``;
   return {
@@ -320,19 +347,23 @@ function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">, 
   };
 }
 
-async function linkedFileKeysFor(options: Pick<LibraryQuery, "usage" | "linkedFileKeys">): Promise<readonly string[]> {
-  return options.usage ? (options.linkedFileKeys ?? (await findLinkedFileKeys())) : [];
+async function scopeInputs(options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<ScopeInputs> {
+  const [linkedFileKeys, collections] = await Promise.all([
+    options.usage ? (options.linkedFileKeys ?? findLinkedFileKeys()) : [],
+    options.search || (options.collection && options.usage !== "unused") ? contentCollectionSlugs(getDb()) : [],
+  ]);
+  return { linkedFileKeys, collections };
 }
 
 export async function countLibraryImages(options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<number> {
-  const { from, where } = libraryScope(options, await linkedFileKeysFor(options));
+  const { from, where } = libraryScope(options, await scopeInputs(options));
   const { rows } = await sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(getDb());
   return Number(rows[0]?.total ?? 0);
 }
 
 export async function listLibraryImages(options: LibraryQuery): Promise<LibraryPage> {
   const db = getDb();
-  const { from, where } = libraryScope(options, await linkedFileKeysFor(options));
+  const { from, where } = libraryScope(options, await scopeInputs(options));
 
   const [{ rows }, { rows: countRows }] = await Promise.all([
     sql<{
