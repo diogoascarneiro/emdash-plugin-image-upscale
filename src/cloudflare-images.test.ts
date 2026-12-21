@@ -30,6 +30,14 @@ describe("upscaleWithCloudflareImages", () => {
     await expect(upscaleWithCloudflareImages(request, fetchImage)).rejects.toThrow(/image\/png instead of an upscaled WebP/);
   });
 
+  it("passes on Cloudflare's reason when it falls back to another format", async () => {
+    const warning = 'cf-images 299 "image too large for WebP", cf-images 299 "cache-control is too restrictive"';
+    const fetchImage = async () => new Response(new Uint8Array([1]), { headers: { "content-type": "image/jpeg", warning } });
+    await expect(upscaleWithCloudflareImages(request, fetchImage)).rejects.toThrow(
+      "Cloudflare Images returned image/jpeg instead of an upscaled WebP: image too large for WebP.",
+    );
+  });
+
   it("refuses bodies over the size limit", async () => {
     const fetchImage = async () =>
       new Response(new Uint8Array([1]), { headers: { "content-type": "image/webp", "content-length": String(64 * 1024 * 1024) } });

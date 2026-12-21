@@ -20,7 +20,7 @@ const png = (width: number, height: number) => ({ mimeType: "image/png", width, 
 
 describe("planUpscale", () => {
   it("skips an image already found to be transparent", () => {
-    expect(planUpscale({ ...png(800, 450), transparent: true }, 2)).toEqual({ upscale: false, reason: "has-transparency" });
+    expect(planUpscale({ ...png(800, 450), transparent: true }, 2, "pruna")).toEqual({ upscale: false, reason: "has-transparency" });
   });
 
   it.each([
@@ -32,11 +32,26 @@ describe("planUpscale", () => {
     [500, 250, 2, 2000, 1000],
     [800, 450, 4, 2667, 1500],
   ])("upscales %ix%i at %i MP to %ix%i", (width, height, target, outputWidth, outputHeight) => {
-    expect(planUpscale(png(width, height), target)).toMatchObject({ upscale: true, outputWidth, outputHeight });
+    expect(planUpscale(png(width, height), target, "pruna")).toMatchObject({ upscale: true, outputWidth, outputHeight });
   });
 
-  it("lowers the target so the longest side stays within 4000px", () => {
-    expect(planUpscale(png(2000, 200), 2)).toMatchObject({ upscale: true, targetMegapixels: 1, outputWidth: 3162, outputHeight: 316 });
+  it("lowers Pruna's whole-megapixel target so the longest side stays within 4000px", () => {
+    expect(planUpscale(png(2000, 200), 2, "pruna")).toMatchObject({
+      upscale: true,
+      targetMegapixels: 1,
+      outputWidth: 3162,
+      outputHeight: 316,
+    });
+  });
+
+  it("takes Cloudflare Images right up to its 2560px WebP limit instead of rounding the target down", () => {
+    expect(planUpscale(png(1600, 483), 2, "cloudflare-images")).toMatchObject({ upscale: true, outputWidth: 2560, outputHeight: 773 });
+    expect(planUpscale(png(800, 450), 4, "cloudflare-images")).toMatchObject({ upscale: true, outputWidth: 2560, outputHeight: 1440 });
+    expect(planUpscale(png(800, 450), 2, "cloudflare-images")).toMatchObject({ upscale: true, targetMegapixels: 2, outputWidth: 1886 });
+  });
+
+  it("still skips images the side limit leaves too little gain for", () => {
+    expect(planUpscale(png(2200, 500), 2, "cloudflare-images")).toEqual({ upscale: false, reason: "gain-too-small" });
   });
 
   it.each([
@@ -49,11 +64,11 @@ describe("planUpscale", () => {
     [{ mimeType: "image/png", width: null, height: null }, "missing-dimensions"],
     [{ mimeType: "image/png", width: 400, height: 300, size: 17 * 1024 * 1024 }, "too-large-file"],
   ])("skips %o as %s", (image, reason) => {
-    expect(planUpscale(image, 2)).toEqual({ upscale: false, reason });
+    expect(planUpscale(image, 2, "pruna")).toEqual({ upscale: false, reason });
   });
 
   it("never requests more than the 4 MP maximum", () => {
-    expect(planUpscale(png(800, 450), 16)).toMatchObject({ targetMegapixels: 4 });
+    expect(planUpscale(png(800, 450), 16, "pruna")).toMatchObject({ targetMegapixels: 4 });
   });
 });
 

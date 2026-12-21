@@ -16,7 +16,17 @@ import { StackIcon } from "@phosphor-icons/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { callRoute, editorUrl, errorMessage } from "./admin-api";
 import { ReplaceDialog, replaceSummaryText, type ReplaceOutcome, type ReplacePair, type ReplaceResults } from "./admin-replace";
-import { ExternalLink, formatDimensions, ImagesReachableBanner, MediaFigure, plural, REVISIONS_NOTE, Thumbnail } from "./admin-shared";
+import {
+  countOf,
+  ExternalLink,
+  formatDimensions,
+  ImagesReachableBanner,
+  MediaFigure,
+  plural,
+  REVISIONS_NOTE,
+  Thumbnail,
+  useSite,
+} from "./admin-shared";
 import type { BatchCounts, BatchItemResult, BatchJobView, BatchOutcome, LibraryFilter, StoredResult } from "./batch";
 import {
   browserRunUrl,
@@ -127,6 +137,7 @@ function ResultRow({ result, replaced, onReplace }: ResultRowProps) {
   const { before, after } = result;
   const usedIn = result.usedIn ?? [];
   const pair = replacePair(result);
+  const { words } = useSite();
   return (
     <li className="grid gap-3 py-3">
       <div className="flex items-start gap-3">
@@ -157,13 +168,13 @@ function ResultRow({ result, replaced, onReplace }: ResultRowProps) {
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
               {replaced ? (
                 <span className={"error" in replaced ? "text-kumo-danger" : "font-medium text-kumo-success"}>
-                  {replaceSummaryText(replaced)}
+                  {replaceSummaryText(replaced, words)}
                 </span>
               ) : (
                 pair &&
                 onReplace && (
                   <Button size="sm" variant="primary" onClick={() => onReplace(pair)}>
-                    Replace in {plural(usedIn.length, "post")}
+                    Replace in {countOf(usedIn.length, words)}
                   </Button>
                 )
               )}
@@ -311,7 +322,7 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
               Images not used in content are replaced in place
               {deleteOriginals ? "; their originals are deleted." : "; their originals are kept."}
             </li>
-            <li>Images used in content get a new, upscaled copy, and the original stays.</li>
+            <li>Images used in content get a new, upscaled copy, and the original is kept.</li>
             <li>Images that can't be upscaled, or already have an upscaled copy, are skipped.</li>
             {matching && matching.total > MAX_BATCH_IMAGES && <li>A batch takes at most {MAX_BATCH_IMAGES} images.</li>}
           </Dialog.Description>
@@ -439,6 +450,7 @@ function JobResults({ jobId, outcome }: { jobId: string; outcome: "failed" | "co
     [jobId, outcome],
   );
   const replace = useReplace();
+  const { words } = useSite();
   const pending = replace.pending(items);
 
   useEffect(() => {
@@ -450,7 +462,7 @@ function JobResults({ jobId, outcome }: { jobId: string; outcome: "failed" | "co
     <div className="grid gap-2">
       {pending.length > 1 && (
         <Button size="sm" variant="primary" className="w-fit" onClick={() => replace.open(pending)}>
-          Replace all {pending.length} shown in posts
+          Replace all {pending.length} shown in {words.area}
         </Button>
       )}
       <ul className="grid divide-y divide-kumo-line">
@@ -524,7 +536,7 @@ function JobCard({ job, onChanged }: { job: BatchJobView; onChanged: () => void 
           )}
           {job.status !== "running" && (
             <Tooltip
-              content="Removes this job from the list. Upscaled images stay in the media library."
+              content="Removes this job from the list. Upscaled images are kept in the media library."
               render={<Button size="sm" variant="ghost" loading={busy} onClick={() => void act("batch/clear", "Job cleared")} />}
             >
               Clear
@@ -619,7 +631,11 @@ export function BatchJobsTab({ onRunningChange }: { onRunningChange?: (running: 
       <Empty
         icon={<StackIcon size={32} />}
         title="No batch jobs yet"
-        description='Select images in the media library, start a batch and choose "Server queue".'
+        description={
+          data.queueEnabled
+            ? 'Select images in the media library, start a batch and choose "Server queue".'
+            : "This site has no upscale queue, so batches run in a browser tab instead. The README explains how to add one."
+        }
       />
     );
   }
@@ -630,7 +646,7 @@ export function BatchJobsTab({ onRunningChange }: { onRunningChange?: (running: 
         <span className="text-sm text-kumo-subtle">{plural(data.jobs.length, "job")}</span>
         {finishedIds.length > 0 && (
           <Tooltip
-            content="Removes every job that isn't running. Upscaled images stay in the media library."
+            content="Removes every job that isn't running. Upscaled images are kept in the media library."
             render={<Button size="sm" variant="ghost" loading={clearing} onClick={() => void clearFinished(finishedIds)} />}
           >
             Clear finished jobs
@@ -670,6 +686,7 @@ export function BatchRunPage() {
   const stopRequested = useRef(false);
   const started = useRef(false);
   const replace = useReplace();
+  const { words } = useSite();
 
   useEffect(() => {
     if (!plan) return;
@@ -764,12 +781,12 @@ export function BatchRunPage() {
   const statusNote = active
     ? stopping
       ? "Stopping after the images in progress…"
-      : "Keep this tab open. Closing it stops the run; finished images stay upscaled."
+      : "Keep this tab open. Closing it stops the run; finished images are kept."
     : status === "stopped"
       ? `${plural(left.length, "image")} not started.`
       : `${
           pendingReplaces.length > 0
-            ? `${plural(pendingReplaces.length, "image")} used in posts ${pendingReplaces.length === 1 ? "was" : "were"} saved as new copies, so those posts still show the old ${pendingReplaces.length === 1 ? "image" : "images"}. `
+            ? `${plural(pendingReplaces.length, "image")} used in ${words.area} ${pendingReplaces.length === 1 ? "was" : "were"} saved as new copies, so those ${words.many} still show the old ${pendingReplaces.length === 1 ? "image" : "images"}. `
             : ""
         }You can close this tab.`;
 
@@ -807,7 +824,7 @@ export function BatchRunPage() {
           <div className="flex flex-wrap gap-2">
             {pendingReplaces.length > 0 && (
               <Button variant="primary" onClick={() => replace.open(pendingReplaces)}>
-                Replace {pendingReplaces.length === 1 ? "it" : `all ${pendingReplaces.length}`} in posts
+                Replace {pendingReplaces.length === 1 ? "it" : `all ${pendingReplaces.length}`} in {words.area}
               </Button>
             )}
             {status === "running" && (

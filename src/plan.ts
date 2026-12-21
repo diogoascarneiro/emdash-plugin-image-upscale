@@ -50,6 +50,12 @@ export const MAX_SCALE = 4;
 export const MIN_SCALE = 1.25;
 // /_image rejects transforms above 4000px and falls back to the full original.
 export const MAX_OUTPUT_SIDE = 4000;
+// Cloudflare Images won't encode a WebP past 2560 px per side and quietly returns JPEG instead (not in its docs).
+export const CLOUDFLARE_WEBP_MAX_SIDE = 2560;
+
+export function maxOutputSide(upscaler: Upscaler): number {
+  return upscaler === "cloudflare-images" ? CLOUDFLARE_WEBP_MAX_SIDE : MAX_OUTPUT_SIDE;
+}
 // Inputs are under 4 MP, so 10 MiB covers them; the base64 request body roughly triples memory use.
 export const MAX_INPUT_BYTES = 10 * 1024 * 1024;
 // A 4000px-per-side PNG stays well under this; anything larger is not an image we asked for.
@@ -87,7 +93,7 @@ export const SKIP_REASON_LABELS: Record<SkipReason, string> = {
   "too-large-file": "The file is larger than 10 MB.",
   "has-transparency": "The image has transparent areas, which AI upscaling turns black.",
   "already-at-target": "The image already meets the target resolution.",
-  "too-small": `Reaching 1 MP would need more than ${MAX_SCALE}× upscaling or exceed ${MAX_OUTPUT_SIDE}px.`,
+  "too-small": `Reaching 1 MP would need more than ${MAX_SCALE}× upscaling or exceed the upscaler's size limit.`,
   "gain-too-small": `The resolution gain would be under ${MIN_SCALE}×.`,
 };
 
@@ -96,7 +102,7 @@ export const SKIP_REASON_LABELS: Record<SkipReason, string> = {
  * within the settings target, MAX_SCALE and MAX_OUTPUT_SIDE, assuming aspect ratio is kept.
  */
 // Keep upscaleCandidateFilter in upscale.ts in sync: it repeats these checks in SQL for the library filter.
-export function planUpscale(image: UpscaleCandidate, settingsTargetMegapixels: number): UpscalePlan {
+export function planUpscale(image: UpscaleCandidate, settingsTargetMegapixels: number, upscaler: Upscaler): UpscalePlan {
   if (!SUPPORTED_INPUT_TYPES.has(image.mimeType)) return { upscale: false, reason: "unsupported-type" };
   const { width, height } = image;
   if (!width || !height) return { upscale: false, reason: "missing-dimensions" };
@@ -108,8 +114,13 @@ export function planUpscale(image: UpscaleCandidate, settingsTargetMegapixels: n
   if (inputPixels >= requestedMegapixels * PIXELS_PER_MEGAPIXEL) return { upscale: false, reason: "already-at-target" };
 
   const maxMegapixelsByScale = (inputPixels * MAX_SCALE ** 2) / PIXELS_PER_MEGAPIXEL;
-  const maxMegapixelsBySide = (inputPixels * (MAX_OUTPUT_SIDE / Math.max(width, height)) ** 2) / PIXELS_PER_MEGAPIXEL;
-  const targetMegapixels = Math.floor(Math.min(requestedMegapixels, maxMegapixelsByScale, maxMegapixelsBySide));
+  const maxMegapixelsBySide = (inputPixels * (maxOutputSide(upscaler) / Math.max(width, height)) ** 2) / PIXELS_PER_MEGAPIXEL;
+  const wholeMegapixels = Math.floor(Math.min(requestedMegapixels, maxMegapixelsByScale));
+  // Cloudflare Images takes exact pixel sizes, so a wide image goes right up to the side limit instead of rounding down.
+  const targetMegapixels =
+    upscaler === "cloudflare-images" && maxMegapixelsBySide < wholeMegapixels
+      ? maxMegapixelsBySide
+      : Math.floor(Math.min(wholeMegapixels, maxMegapixelsBySide));
   if (targetMegapixels < 1) return { upscale: false, reason: "too-small" };
 
   const scale = Math.sqrt((targetMegapixels * PIXELS_PER_MEGAPIXEL) / inputPixels);

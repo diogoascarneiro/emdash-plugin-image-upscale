@@ -4,6 +4,7 @@ import {
   browserRunUrl,
   countResults,
   pickedImagesLabel,
+  pluginPageUrl,
   readBrowserRun,
   saveBrowserRun,
   takeBrowserRun,
@@ -141,6 +142,24 @@ describe("browserRunUrl", () => {
     ["/_emdash/admin/plugins/image-upscale/settings", "/_emdash/admin/plugins/image-upscale/batch-run?run=a%20b"],
   ])("maps %s", (pathname, expected) => {
     expect(browserRunUrl(pathname, "a b")).toBe(expected);
+  });
+});
+
+describe("pluginPageUrl", () => {
+  const root = "/_emdash/admin/plugins/image-upscale";
+  it.each([
+    [`${root}/library`, "", root],
+    [`${root}/library`, "/cleanup", `${root}/cleanup`],
+    [`${root}/cleanup`, "/library", `${root}/library`],
+    [`${root}/`, "/cleanup", `${root}/cleanup`],
+    [`${root}/library/`, "/cleanup", `${root}/cleanup`],
+  ])("maps %s + %j", (pathname, page, expected) => {
+    expect(pluginPageUrl(pathname, page)).toBe(expected);
+  });
+
+  it("without the plugin root, drops trailing slashes and appends the page", () => {
+    expect(pluginPageUrl("/admin/somewhere//", "/cleanup")).toBe("/admin/somewhere/cleanup");
+    expect(pluginPageUrl("/", "/cleanup")).toBe("/cleanup");
   });
 });
 

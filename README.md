@@ -6,22 +6,28 @@ nothing uses.
 
 ## What it does
 
-- **Media library tab.** Lists every image with its size now and after upscaling. Open one, pick a target (1–4 MP) and
-  upscale it.
+- **Media library page.** Lists every image with its size now and after upscaling, searchable by filename or by the slug
+  of content that uses it. Open one, pick a target (1–4 MP) and upscale it. An image with an upscaled copy shows a
+  before/after slider.
   - Images used in content get a new copy named `<name>-upscaled.<ext>`; the original isn't touched.
   - Unused images are replaced in place after a confirm step, so they keep their id, alt text and caption. The old file
     is kept as "(original)" unless you turn that off.
 - **Replace in posts.** After an upscale, a checklist shows every post that uses the original. Ticked posts switch to
   the copy (featured images, images in the body, galleries and the SEO image) and are published or saved as drafts.
   Posts with unpublished edits are only saved as drafts.
-- **Cleanup tab.** Three steps with counts: originals to replace in posts, replaced originals to delete, and images
+- **Cleanup page.** Three steps with counts: originals to replace in posts, replaced originals to delete, and images
   nothing uses. Every delete re-checks usage first and is skipped if the image is in use.
 - **Batch upscaling.** Pick images (or everything matching a search) and run them in a browser tab or on a Cloudflare
-  Queue. The Batch jobs tab shows progress, failures and retries.
+  Queue. The Batch jobs page shows progress, failures and retries.
+- **Translations and content types.** Translations are listed under the entry in the site's default locale. Sites with
+  several collections get a content type filter and labels.
 - **Automatic upscaling (optional).** New uploads below the target are upscaled on the queue, and the originals can be
   deleted after 24 hours if nothing uses them.
-- **Safety.** Transparent images are skipped (AI upscaling turns see-through areas black), output with the wrong size or
-  shape is thrown away, and the media swap only commits if nothing changed during the upscale.
+- **MCP tools (optional).** `find_images`, `upscale_image`, `start_batch` and `batch_jobs` let agents find and upscale
+  images. None of them delete anything. An admin enables MCP for the plugin in EmDash, and tokens need the `mcp:tools`
+  scope.
+- **Safety.** Transparent and animated images are skipped (AI upscaling turns see-through areas black), output with the
+  wrong size or shape is thrown away, and the media swap only commits if nothing changed during the upscale.
 
 ## Requirements
 
@@ -36,14 +42,14 @@ nothing uses.
 
 ## Upscalers
 
-Pick one in the plugin's Settings tab. Cloudflare Images is the default, and Pruna is opt-in: a site needs no `AI`
+Pick one on the plugin's Settings page. Cloudflare Images is the default, and Pruna is opt-in: a site needs no `AI`
 binding, gateway or credits unless someone picks it. On a site without the `AI` binding, Pruna is greyed out.
 
 |                                              | Cloudflare Images                                                                         | Pruna (`pruna/p-image-upscale`)                                                                           |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | Runs through                                 | `fetch()` with `cf.image.upscale: "generate"`                                             | The Workers AI binding, through an AI Gateway                                                             |
 | Needs                                        | Image Transformations on for the site's zone, and media files reachable from the internet | An `AI` binding and AI Gateway credits                                                                    |
-| Output                                       | WebP                                                                                      | WebP or PNG, with an optional "enhance fine details" pass                                                 |
+| Output                                       | WebP, up to 2560 px per side                                                              | WebP or PNG, with an optional "enhance fine details" pass                                                 |
 | Local dev and sites behind Cloudflare Access | Don't work (see below)                                                                    | Work: the plugin sends the image bytes (local dev needs `wrangler login`; it uses your account's credits) |
 | Cost                                         | One Images transformation per upscale (5,000 a month free, then billed per 1,000)         | Billed per image through AI Gateway credits                                                               |
 
@@ -149,8 +155,9 @@ storage as the admin.
 
 ## Using it
 
-Open **Image upscale** in the EmDash admin sidebar (`/_emdash/admin/plugins/image-upscale/`). The Settings tab sets the
-upscaler, the target size, how many images run at once, and automatic upscaling.
+Open the **Image upscale** group in the EmDash admin sidebar: Media library, Cleanup, Batch jobs and Settings
+(`/_emdash/admin/plugins/image-upscale/library`). Settings sets the upscaler, the target size, how many images run at
+once, and automatic upscaling. Each opened image has its own URL, so Back and shared links work.
 
 Older post revisions aren't checked before a delete. If an editor restores a revision that used a deleted image, the
 image shows as missing. The admin says so next to every delete option.
@@ -177,8 +184,8 @@ To try a local build in a site, pack it and install the tarball, so peer depende
 published package would:
 
 ```sh
-pnpm pack                                   # emdash-plugin-image-upscale-0.1.0.tgz
-cd ../my-site && pnpm add ../emdash-plugin-image-upscale/emdash-plugin-image-upscale-0.1.0.tgz
+pnpm pack                                   # emdash-plugin-image-upscale-0.2.0.tgz
+cd ../my-site && pnpm add ../emdash-plugin-image-upscale/emdash-plugin-image-upscale-0.2.0.tgz
 ```
 
 pnpm keeps its copy of a tarball with the same name and version. After re-packing, reinstall it in the site with

@@ -6,7 +6,15 @@ import { runUpscaleModel } from "./model";
 import { DEFAULT_SETTINGS, planUpscale, publicErrorMessage, UpscaleError } from "./plan";
 import { hasTransparency } from "./transparency";
 import { env as workersEnv } from "cloudflare:workers";
-import { deleteMediaIfUnused, findMediaUsage, likePattern, listLibraryImages, TransparentImageError, upscaleMedia } from "./upscale";
+import {
+  deleteMediaIfUnused,
+  findLinkedFileKeys,
+  findMediaUsage,
+  likePattern,
+  listLibraryImages,
+  TransparentImageError,
+  upscaleMedia,
+} from "./upscale";
 
 const { requestContext } = vi.hoisted(() => ({ requestContext: { db: undefined as unknown } }));
 
@@ -40,13 +48,15 @@ function fakeDb(
   delayMs: (statement: string) => number = () => 0,
 ) {
   const statements: string[] = [];
+  const parameters: unknown[][] = [];
   let inFlight = 0;
   let peakInFlight = 0;
   class RecordingDriver extends DummyDriver {
     override async acquireConnection(): Promise<DatabaseConnection> {
       return {
-        executeQuery: async <R>(query: { sql: string }) => {
+        executeQuery: async <R>(query: { sql: string; parameters: readonly unknown[] }) => {
           statements.push(query.sql);
+          parameters.push([...query.parameters]);
           const delay = delayMs(query.sql);
           peakInFlight = Math.max(peakInFlight, ++inFlight);
           if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
@@ -66,7 +76,7 @@ function fakeDb(
       createQueryCompiler: () => new PostgresQueryCompiler(),
     },
   });
-  return { db, statements, peakInFlight: () => peakInFlight };
+  return { db, statements, parameters, peakInFlight: () => peakInFlight };
 }
 
 describe("likePattern", () => {
@@ -98,10 +108,76 @@ describe("listLibraryImages usage filter", () => {
     expect(statement).toContain("_emdash_media_usage");
   });
 
+  it("counts files content links to as used, from one scan of every content table", async () => {
+    const { db, statements } = fakeDb((statement) => {
+      if (statement.includes("_emdash_collections")) return [{ slug: "posts" }, { slug: "pages" }];
+      if (statement.includes('"ec_posts"')) return [{ key: "01M4E5ZEY914E9VMSFBDN19CZC" }];
+      return statement.includes("COUNT(*)") ? [{ total: 0 }] : [];
+    });
+    requestContext.db = db;
+    await listLibraryImages({ page: 1, perPage: 25, usage: "unused" });
+    const scans = statements.filter((statement) => statement.includes('"ec_posts"'));
+    expect(scans).toHaveLength(1);
+    expect(scans[0]).toContain('"ec_posts"');
+    expect(scans[0]).toContain('"ec_pages"');
+    expect(statements.find((statement) => statement.includes("ORDER BY"))).toContain("<> ALL(");
+  });
+
   it("adds no usage condition by default", async () => {
     const statement = await query();
     expect(statement).not.toContain(NOT_IN_USAGE_INDEX);
     expect(statement).not.toContain("AND NOT (");
+  });
+});
+
+describe("listLibraryImages collection, ids and search", () => {
+  const run = async (options: Partial<Parameters<typeof listLibraryImages>[0]>) => {
+    const { db, statements, parameters } = fakeDb((statement) => (statement.includes("COUNT(*)") ? [{ total: 0 }] : []));
+    requestContext.db = db;
+    await listLibraryImages({ page: 1, perPage: 25, ...options });
+    const index = statements.findIndex((statement) => statement.includes("ORDER BY"));
+    return { statement: statements[index]!, params: parameters[index]! };
+  };
+  const HOSTILE = "x'; DROP TABLE media;--";
+
+  it("binds the collection as a parameter against the usage index's current sources", async () => {
+    const { statement, params } = await run({ collection: HOSTILE });
+    expect(statement).toContain("s.collection_slug = $");
+    expect(statement).toContain("s.current_generation = u.generation");
+    expect(statement).not.toContain("DROP TABLE");
+    expect(params).toContain(HOSTILE);
+  });
+
+  it("binds ids as one array parameter", async () => {
+    const { statement, params } = await run({ ids: ["A", HOSTILE] });
+    expect(statement).toMatch(/media\.id = ANY\(\$\d+::text\[\]\)/);
+    expect(statement).not.toContain("DROP TABLE");
+    expect(params).toContainEqual(["A", HOSTILE]);
+  });
+
+  it("searches filenames and content slugs with the same escaped, bound pattern", async () => {
+    const { statement, params } = await run({ search: "50%_off" });
+    expect(statement).toContain("filename ILIKE $");
+    expect(statement).toContain("s.content_slug ILIKE $");
+    expect(statement).not.toContain("50%");
+    expect(params.filter((param) => param === "%50\\%\\_off%")).toHaveLength(2);
+  });
+
+  it("adds none of them when the options are absent", async () => {
+    const { statement } = await run({});
+    expect(statement).not.toContain("collection_slug");
+    expect(statement).not.toContain("content_slug");
+    expect(statement).not.toContain("= ANY(");
+  });
+
+  it("counts a page with the same filters in its total", async () => {
+    const { db, statements } = fakeDb((statement) => (statement.includes("COUNT(*)") ? [{ total: 3 }] : []));
+    requestContext.db = db;
+    await listLibraryImages({ page: 1, perPage: 25, collection: "posts", ids: ["A"], search: "og" });
+    const count = statements.find((statement) => statement.includes("COUNT(*)"))!;
+    expect(count).toContain("s.collection_slug = $");
+    expect(count).toContain("media.id = ANY(");
+    expect(count).toContain("s.content_slug ILIKE $");
   });
 });
 
@@ -121,12 +197,20 @@ describe("findMediaUsage", () => {
     expect(statements.some((statement) => statement.includes("_emdash_collections"))).toBe(true);
   });
 
-  it("skips content collections with includeContent: false but still checks other tables", async () => {
-    const { db, statements } = fakeDb((statement) => (statement.includes("FROM media WHERE id") ? respond(statement) : [{}]));
+  it("with includeContent: false, only finds content that links to the file, and still checks other tables", async () => {
+    const key = "01M4E5ZEY914E9VMSFBDN19CZC.png";
+    const { db, statements, parameters } = fakeDb((statement) => {
+      if (statement.includes("FROM media WHERE id")) return [{ storage_key: key }];
+      if (statement.includes("_emdash_collections")) return [{ slug: "posts" }];
+      if (statement.includes('"ec_posts"')) return [{ id: "P1", title: "Links it" }];
+      return [{}];
+    });
     requestContext.db = db;
     const usage = await findMediaUsage("M1", { includeContent: false });
-    expect(statements.some((statement) => statement.includes("_emdash_collections") || statement.includes("ec_"))).toBe(false);
-    expect(usage.entries).toEqual([]);
+    const contentScan = statements.findIndex((statement) => statement.includes('"ec_posts"'));
+    expect(parameters[contentScan]).toContain("%/api/media/file/01M4E5ZEY914E9VMSFBDN19CZC%");
+    expect(parameters[contentScan]).not.toContain("%M1%");
+    expect(usage.entries).toEqual([{ collection: "posts", id: "P1", title: "Links it" }]);
     expect(usage.otherReferences.length).toBeGreaterThan(0);
   });
 
@@ -347,7 +431,7 @@ describe("upscaleMedia swapping files in place", () => {
       (statement) => (statement.trimStart().startsWith("UPDATE media") ? updatedRows : undefined),
     );
     requestContext.db = db;
-    const plan = planUpscale(original, DEFAULT_SETTINGS.targetMegapixels);
+    const plan = planUpscale(original, DEFAULT_SETTINGS.targetMegapixels, DEFAULT_SETTINGS.upscaler);
     if (!plan.upscale) throw new Error("expected an upscale plan");
     const output = {
       id: "U1",
@@ -421,5 +505,30 @@ describe("upscaleMedia with Pruna", () => {
     const error = await upscaleMedia(setup(), "M1", { deleteOriginal: false, settings: pruna }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(UpscaleError);
     expect(publicErrorMessage(error)).toContain("Pruna needs the Workers AI binding");
+  });
+});
+
+describe("findLinkedFileKeys", () => {
+  it("finds the storage keys content links to, published or in a draft, with a pattern that skips other ids", async () => {
+    const { db, statements, parameters } = fakeDb((statement) => {
+      if (statement.includes("_emdash_collections")) return [{ slug: "posts" }];
+      return [{ key: "01M4E5ZEY914E9VMSFBDN19CZC" }];
+    });
+    requestContext.db = db;
+    expect(await findLinkedFileKeys()).toEqual(["01M4E5ZEY914E9VMSFBDN19CZC"]);
+    const scan = statements.findIndex((statement) => statement.includes("regexp_matches"));
+    expect(statements[scan]).toContain("t.draft_revision_id");
+    const pattern = new RegExp(String(parameters[scan]!.find((value) => String(value).includes("/api/media/file/"))), "g");
+    const doc = JSON.stringify({
+      id: "01M34TXH0FZTQSH1FC5RFZ8XF4",
+      content: [
+        {
+          _type: "image",
+          asset: { _ref: "01KW460WQBES644ZVYAG5MR6W7" },
+          linkUrl: "/_emdash/api/media/file/01M4E5ZEY914E9VMSFBDN19CZC.png",
+        },
+      ],
+    });
+    expect([...doc.matchAll(pattern)].map((match) => match[1])).toEqual(["01M4E5ZEY914E9VMSFBDN19CZC"]);
   });
 });

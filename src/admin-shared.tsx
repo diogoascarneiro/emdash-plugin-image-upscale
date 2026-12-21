@@ -1,8 +1,9 @@
 import { Banner, Button } from "@cloudflare/kumo";
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
-import { useEffect, useId, useState, type SyntheticEvent } from "react";
+import { createContext, useContext, useEffect, useId, useState, type SyntheticEvent } from "react";
 import { callRoute, editorUrl } from "./admin-api";
-import type { MediaPreview, MediaUsage } from "./upscale";
+import { groupTranslations, type TranslatableEntry } from "./translations";
+import type { EntryInfo, MediaPreview, MediaUsage, SiteInfo } from "./upscale";
 
 // Same approach as the admin media library: a small /_image rendition, falling back to the original.
 export function thumbnailUrl(fileUrl: string, mimeType: string, width: number): string {
@@ -43,6 +44,55 @@ export function fileType(mimeType: string): string {
 
 export function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** What the UI calls content: the collection's own name on single-collection sites ("post"), "entry" otherwise. */
+export interface ContentWords {
+  one: string;
+  many: string;
+  /** "Replace in posts" on the blog, "Replace in content" with several collections. */
+  area: string;
+}
+
+export interface Site extends SiteInfo {
+  words: ContentWords;
+  /** The collection's label where there's more than one collection to tell apart, otherwise null. */
+  collectionLabel: (slug: string) => string | null;
+}
+
+export function siteFromInfo(info: SiteInfo): Site {
+  const only = info.collections.length === 1 ? info.collections[0] : undefined;
+  const many = only?.label.toLowerCase() ?? "entries";
+  const words = {
+    one: (only?.labelSingular ?? (only ? only.label.replace(/s$/i, "") : "entry")).toLowerCase(),
+    many,
+    area: only ? many : "content",
+  };
+  const labels = new Map(info.collections.map((collection) => [collection.slug, collection.label]));
+  return { ...info, words, collectionLabel: (slug) => (info.collections.length > 1 ? (labels.get(slug) ?? slug) : null) };
+}
+
+const SiteContext = createContext<Site>(siteFromInfo({ defaultLocale: null, collections: [] }));
+export const SiteProvider = SiteContext.Provider;
+
+export function useSite(): Site {
+  return useContext(SiteContext);
+}
+
+/** Loads the site's collections and default locale once per page; null while loading. */
+export function useSiteInfo(): Site | null {
+  const [site, setSite] = useState<Site | null>(null);
+  useEffect(() => {
+    callRoute<SiteInfo>("site-info")
+      .then((info) => setSite(siteFromInfo(info)))
+      // Only labels and grouping depend on it; the generic words still work.
+      .catch(() => setSite(siteFromInfo({ defaultLocale: null, collections: [] })));
+  }, []);
+  return site;
+}
+
+export function countOf(count: number, words: ContentWords): string {
+  return `${count} ${count === 1 ? words.one : words.many}`;
 }
 
 const THUMB_SIZES = { sm: "h-10 w-10", md: "h-12 w-16" } as const;
@@ -90,17 +140,104 @@ export function MediaFigure({ label, image }: { label: string; image: MediaPrevi
   );
 }
 
-export function UsedInList({ entries }: { entries: MediaUsage["entries"] }) {
+/** Locale and translation group for usage entries, which EmDash's usage API leaves out. */
+export function useEntryInfo(entries: MediaUsage["entries"]): Map<string, EntryInfo> {
+  const [info, setInfo] = useState<Map<string, EntryInfo>>(new Map());
+  // The route takes up to 500; past that, the rest just aren't grouped.
+  const key = entries
+    .slice(0, 500)
+    .map((entry) => `${entry.collection}:${entry.id}`)
+    .join(",");
+  useEffect(() => {
+    if (!key) return;
+    let cancelled = false;
+    callRoute<EntryInfo[]>("entries/info", {
+      entries: key.split(",").map((pair) => ({ collection: pair.split(":")[0], id: pair.split(":")[1] })),
+    })
+      .then((rows) => !cancelled && setInfo(new Map(rows.map((row) => [`${row.collection}:${row.id}`, row]))))
+      // Without it, entries just aren't grouped.
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [key]);
+  return info;
+}
+
+export function LocaleTag({ locale }: { locale: string | null | undefined }) {
+  if (!locale) return null;
+  return <span className="shrink-0 rounded border border-kumo-line px-1 text-xs text-kumo-subtle">{locale}</span>;
+}
+
+export function CollectionTag({ collection }: { collection: string }) {
+  const label = useSite().collectionLabel(collection);
+  return label ? <span className="shrink-0 rounded bg-kumo-tint px-1 text-xs text-kumo-subtle">{label}</span> : null;
+}
+
+interface UsedInListProps {
+  entries: MediaUsage["entries"];
+  /** Entries after the first `limit` (translations count with their entry) are summed up in a line. */
+  limit?: number;
+  /** More entries exist than were loaded. */
+  more?: boolean;
+}
+
+/** Entries that use an image, translations listed under the entry in the default locale. */
+export function UsedInList({ entries, limit = Infinity, more = false }: UsedInListProps) {
+  const site = useSite();
+  const info = useEntryInfo(entries);
+  const annotated: Array<MediaUsage["entries"][number] & TranslatableEntry> = entries.map((entry) => ({
+    ...entry,
+    locale: info.get(`${entry.collection}:${entry.id}`)?.locale,
+    translationGroup: info.get(`${entry.collection}:${entry.id}`)?.translationGroup,
+  }));
+  const link = (entry: (typeof annotated)[number]) => (
+    <a href={editorUrl(entry.collection, entry.id)} target="_blank" rel="noopener noreferrer" className="text-kumo-link">
+      {entry.title ?? entry.id}
+    </a>
+  );
+  const groups = groupTranslations(annotated, site.defaultLocale);
+  const hidden = groups.slice(limit).reduce((sum, group) => sum + 1 + group.translations.length, 0);
   return (
-    <ul className="grid list-disc gap-0.5 pl-5 text-sm">
-      {entries.map((entry) => (
-        <li key={`${entry.collection}:${entry.id}`}>
-          <a href={editorUrl(entry.collection, entry.id)} target="_blank" rel="noopener noreferrer" className="text-kumo-link">
-            {entry.title ?? entry.id}
-          </a>
-        </li>
-      ))}
-    </ul>
+    <>
+      <ul className="grid list-disc gap-0.5 pl-4 text-sm">
+        {groups.slice(0, limit).map(({ main, translations }) => (
+          <li key={`${main.collection}:${main.id}`}>
+            <span className="inline-flex flex-wrap items-center gap-1">
+              {link(main)}
+              <LocaleTag locale={translations.length > 0 ? main.locale : undefined} />
+              <CollectionTag collection={main.collection} />
+            </span>
+            {translations.length > 0 && (
+              <span className="block text-kumo-subtle">
+                ↳ {plural(translations.length, "translation")}:{" "}
+                {translations.map((entry, index) => (
+                  <span key={entry.id}>
+                    {index > 0 && ", "}
+                    <a
+                      href={editorUrl(entry.collection, entry.id)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-kumo-link"
+                      title={entry.title ?? entry.id}
+                      aria-label={`${entry.title ?? entry.id}${entry.locale ? ` (${entry.locale})` : ""}`}
+                    >
+                      {entry.locale ?? entry.title ?? entry.id}
+                    </a>
+                  </span>
+                ))}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      {(hidden > 0 || more) && (
+        <p className="text-sm text-kumo-subtle">
+          and {hidden}
+          {more ? "+" : ""} more {hidden === 1 && !more ? site.words.one : site.words.many}
+        </p>
+      )}
+    </>
   );
 }
 

@@ -73,12 +73,17 @@ export function takeBrowserRun(id: string, storage: Storage = window.localStorag
   return plan;
 }
 
-/** The run tab's address: this plugin's admin path with `/batch-run` in place of the page path. */
-export function browserRunUrl(pathname: string, id: string): string {
+/** The URL of one of the plugin's admin pages, such as "/cleanup", from the current page's path. */
+export function pluginPageUrl(pathname: string, page: string): string {
   const pluginRoot = "/plugins/image-upscale";
   const index = pathname.lastIndexOf(pluginRoot);
   const base = index === -1 ? pathname.replace(/\/+$/, "") : pathname.slice(0, index + pluginRoot.length);
-  return `${base}/batch-run?run=${encodeURIComponent(id)}`;
+  return `${base}${page}`;
+}
+
+/** The run tab's address: this plugin's admin path with `/batch-run` in place of the page path. */
+export function browserRunUrl(pathname: string, id: string): string {
+  return `${pluginPageUrl(pathname, "/batch-run")}?run=${encodeURIComponent(id)}`;
 }
 
 export const NAMED_IMAGES = 2;

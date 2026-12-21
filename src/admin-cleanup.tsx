@@ -150,7 +150,7 @@ export function DeleteBar({ selection, matching, imagesAtATime, onClear, onDelet
               <Dialog.Description render={<ul />} className="grid list-disc gap-1 pl-4 text-kumo-subtle">
                 <li>The files and their media items are removed. This can't be undone.</li>
                 <li>Each image is checked again with a full content scan first. Any image that's used now is skipped, not deleted.</li>
-                <li>Upscaled copies of these images stay.</li>
+                <li>Upscaled copies of these images are kept.</li>
                 <li>{REVISIONS_NOTE}</li>
               </Dialog.Description>
               <Checkbox

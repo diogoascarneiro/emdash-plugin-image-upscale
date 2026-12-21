@@ -432,7 +432,7 @@ describe("previewReplace", () => {
   it("lists posts with their state and hides the SEO image from other references", async () => {
     const api = fakeApi({
       a: { item: item({ id: "a", data: { title: "From data" } }) },
-      b: { item: publishedItem({ id: "b", locale: "ja-JP" }) },
+      b: { item: publishedItem({ id: "b", locale: "ja-JP", translationGroup: "G1" }) },
     });
     api.findUsage.mockResolvedValue({
       entries: [
@@ -443,8 +443,16 @@ describe("previewReplace", () => {
     });
     expect(await previewReplace(api.asApi(), from.id)).toEqual({
       posts: [
-        { collection: "posts", id: "a", title: "From data", state: "draft", locale: null, savesLive: false },
-        { collection: "posts", id: "b", title: "Entry title", state: "published", locale: "ja-JP", savesLive: false },
+        { collection: "posts", id: "a", title: "From data", state: "draft", locale: null, translationGroup: null, savesLive: false },
+        {
+          collection: "posts",
+          id: "b",
+          title: "Entry title",
+          state: "published",
+          locale: "ja-JP",
+          translationGroup: "G1",
+          savesLive: false,
+        },
       ],
       otherReferences: ["Widget"],
     });
@@ -470,6 +478,7 @@ describe("goesLive", () => {
     title: null,
     state: "published",
     locale: null,
+    translationGroup: null,
     savesLive: false,
     ...overrides,
   });

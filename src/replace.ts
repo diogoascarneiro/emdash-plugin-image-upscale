@@ -21,6 +21,7 @@ export interface ContentItem {
   draftRevisionId?: string | null;
   scheduledAt?: string | null;
   locale?: string | null;
+  translationGroup?: string | null;
   seo?: { image?: string | null } | null;
 }
 
@@ -231,6 +232,7 @@ export interface PostPreview {
   title: string | null;
   state: PublishingState;
   locale: string | null;
+  translationGroup: string | null;
   /** Published with no revision: its collection has no drafts, so any save changes the live page. */
   savesLive: boolean;
 }
@@ -262,6 +264,7 @@ export async function previewReplace(
         title,
         state,
         locale: item.locale ?? null,
+        translationGroup: item.translationGroup ?? null,
         savesLive: state === "published" && !item.liveRevisionId,
       };
     }),

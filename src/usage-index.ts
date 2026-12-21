@@ -13,16 +13,18 @@ export type ResolvedUsage = MediaUsage & { hasMoreEntries?: boolean };
 const SITE_SETTINGS_LABEL = "Site settings";
 
 /**
- * EmDash's index covers content and site settings, but not SEO images, bylines or the other tables
- * the plugin scans, so `others` comes from the plugin's scan with content skipped.
+ * EmDash's index covers content and site settings, but not SEO images, bylines, links to the file or the
+ * other things the plugin scans, so `others` comes from the plugin's scan without the full content scan.
  * Returns null while the index is still being built, so callers fall back to the full scan.
  */
 export function mergeIndexedUsage(indexed: UsageIndexResponse, others: MediaUsage): ResolvedUsage | null {
   if (indexed.coverage.status !== "complete") return null;
   const otherReferences = [...others.otherReferences];
   if (indexed.siteSettings.length > 0 && !otherReferences.includes(SITE_SETTINGS_LABEL)) otherReferences.push(SITE_SETTINGS_LABEL);
+  const entries = indexed.items.map((item) => ({ collection: item.collection, id: item.contentId, title: item.title }));
+  const indexedKeys = new Set(entries.map((entry) => `${entry.collection}:${entry.id}`));
   return {
-    entries: indexed.items.map((item) => ({ collection: item.collection, id: item.contentId, title: item.title })),
+    entries: [...entries, ...others.entries.filter((entry) => !indexedKeys.has(`${entry.collection}:${entry.id}`))],
     otherReferences,
     hasMoreEntries: Boolean(indexed.nextCursor),
   };

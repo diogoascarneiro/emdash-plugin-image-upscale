@@ -1,10 +1,12 @@
 import type { PluginContext, RouteContext } from "emdash";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, UpscaleError } from "./plan";
-import { routes } from "./routes";
+import { mcpTools, routes } from "./routes";
 import {
   checkImagesReachable,
   deleteMediaIfUnused,
+  findEntryInfo,
+  findLinkedFileKeys,
   findMediaUsage,
   findUnlinkedCopies,
   hasAiBinding,
@@ -12,6 +14,7 @@ import {
   countLibraryImages,
   listLibraryImages,
   upscaleMedia,
+  type LibraryImage,
 } from "./upscale";
 import { recordCopies } from "./copies";
 
@@ -19,6 +22,8 @@ vi.mock("./upscale", () => ({
   checkImagesReachable: vi.fn(),
   deleteMediaIfUnused: vi.fn(),
   errorFields: (error: Error) => ({ error: error.message }),
+  findEntryInfo: vi.fn(),
+  findLinkedFileKeys: vi.fn(),
   findMediaUsage: vi.fn(),
   findUnlinkedCopies: vi.fn(),
   hasAiBinding: vi.fn(),
@@ -60,7 +65,7 @@ describe("image upscale routes", () => {
       page: 2,
       perPage: 25,
       search: "og",
-      candidatesForMegapixels: 3,
+      candidatesFor: { targetMegapixels: 3, upscaler: "cloudflare-images" },
       usage: undefined,
       withCopyOnly: false,
       sort: "newest",
@@ -74,7 +79,7 @@ describe("image upscale routes", () => {
       page: 1,
       perPage: 25,
       search: "",
-      candidatesForMegapixels: undefined,
+      candidatesFor: undefined,
       usage: undefined,
       withCopyOnly: false,
       sort: "smallest",
@@ -291,6 +296,15 @@ describe("cleanup/summary", () => {
     expect(countLibraryImages).toHaveBeenNthCalledWith(1, expect.objectContaining({ usage: "used", withCopyOnly: true }));
   });
 
+  it("looks up linked files once and shares them between the step counts", async () => {
+    vi.mocked(isUsageIndexComplete).mockResolvedValue(true);
+    vi.mocked(findLinkedFileKeys).mockResolvedValue(["K1"]);
+    vi.mocked(countLibraryImages).mockResolvedValue(0);
+    await routes["cleanup/summary"].handler(routeContext({}));
+    expect(findLinkedFileKeys).toHaveBeenCalledTimes(1);
+    for (const call of vi.mocked(countLibraryImages).mock.calls) expect(call[0]).toMatchObject({ linkedFileKeys: ["K1"] });
+  });
+
   it("skips the counts while the usage index is incomplete", async () => {
     vi.mocked(isUsageIndexComplete).mockResolvedValue(false);
     expect(await routes["cleanup/summary"].handler(routeContext({}))).toEqual({ counts: null, olderCopiesChecked: null });
@@ -402,5 +416,98 @@ describe("images-reachable", () => {
     const stale = reachableContext({ reachable: true, checkedAt: NOW - minutes(11) });
     expect(await routes["images-reachable"].handler(stale.request)).toEqual({ reachable: false });
     expect(stale.kv.set).toHaveBeenCalledWith("images-reachable", { reachable: false, checkedAt: NOW });
+  });
+});
+
+describe("MCP tools", () => {
+  beforeEach(() => vi.resetAllMocks());
+  afterEach(() => vi.restoreAllMocks());
+
+  it("only reach routes that never delete", () => {
+    expect(Object.values(mcpTools).map((tool) => tool.route)).toEqual(["library", "mcp/upscale", "mcp/batch-start", "batch/jobs"]);
+  });
+
+  it("upscales without deleting the original, at the saved target unless one is given", async () => {
+    const upscale = vi.spyOn(routes.upscale, "handler").mockResolvedValue({});
+    await routes["mcp/upscale"].handler(routeContext({ mediaId: "A", deleteOriginal: true }, { targetMegapixels: "3" }));
+    await routes["mcp/upscale"].handler(routeContext({ mediaId: "B", targetMegapixels: 4 }));
+    expect(upscale.mock.calls.map(([ctx]) => ctx.input)).toEqual([
+      { mediaId: "A", targetMegapixels: 3, deleteOriginal: false },
+      { mediaId: "B", targetMegapixels: 4, deleteOriginal: false },
+    ]);
+  });
+
+  it("starts batches that keep originals, by ids or by filter", async () => {
+    const start = vi.spyOn(routes["batch/start"], "handler").mockResolvedValue({});
+    await routes["mcp/batch-start"].handler(routeContext({ mediaIds: ["A"], deleteOriginals: true }));
+    await routes["mcp/batch-start"].handler(routeContext({ matching: { filter: "candidates", search: "og" } }));
+    expect(start.mock.calls.map(([ctx]) => ctx.input)).toEqual([
+      { selection: { mediaIds: ["A"] }, deleteOriginals: false },
+      { selection: { matching: { filter: "candidates", search: "og", sort: "newest" } }, deleteOriginals: false },
+    ]);
+  });
+
+  it("refuses a batch that doesn't say which images, so nothing runs on every image by accident", async () => {
+    vi.spyOn(routes["batch/start"], "handler").mockResolvedValue({});
+    for (const input of [{}, { matching: {} }, { mediaIds: ["A"], matching: { filter: "all" } }])
+      await expect(routes["mcp/batch-start"].handler(routeContext(input))).rejects.toThrow();
+    expect(routes["batch/start"].handler).not.toHaveBeenCalled();
+  });
+});
+
+describe("image, entry info and collection filter routes", () => {
+  beforeEach(() => vi.resetAllMocks());
+
+  it("returns the one image asked for", async () => {
+    const item = { id: "A", filename: "a.png" } as LibraryImage;
+    vi.mocked(listLibraryImages).mockResolvedValue({ items: [item], total: 1 });
+    await expect(routes.image.handler(routeContext({ mediaId: "A" }))).resolves.toBe(item);
+    expect(listLibraryImages).toHaveBeenCalledWith({ ids: ["A"], page: 1, perPage: 1 });
+  });
+
+  it("answers NOT_FOUND for a missing image and rejects a bad id", async () => {
+    vi.mocked(listLibraryImages).mockResolvedValue({ items: [], total: 0 });
+    await expect(routes.image.handler(routeContext({ mediaId: "gone" }))).rejects.toMatchObject({ code: "NOT_FOUND", status: 404 });
+    for (const input of [{}, { mediaId: "" }, { mediaId: "a".repeat(65) }]) {
+      await expect(routes.image.handler(routeContext(input))).rejects.toThrow();
+    }
+    expect(listLibraryImages).toHaveBeenCalledTimes(1);
+  });
+
+  it("looks up entry info for valid collections", async () => {
+    vi.mocked(findEntryInfo).mockResolvedValue([]);
+    const entries = [{ collection: "blog_posts", id: "e1" }];
+    await routes["entries/info"].handler(routeContext({ entries }));
+    expect(findEntryInfo).toHaveBeenCalledWith(entries);
+  });
+
+  it("rejects entry info for unsafe collection slugs, empty ids and more than 500 entries", async () => {
+    const entry = (collection: string, id = "e1") => ({ collection, id });
+    const bad = [
+      { entries: [entry("Posts")] },
+      { entries: [entry("blog-posts")] },
+      { entries: [entry('posts"; DROP TABLE media;--')] },
+      { entries: [entry("a".repeat(65))] },
+      { entries: [entry("posts", "")] },
+      { entries: Array.from({ length: 501 }, (_, index) => entry("posts", `e${index}`)) },
+    ];
+    for (const input of bad) await expect(routes["entries/info"].handler(routeContext(input))).rejects.toThrow();
+    expect(findEntryInfo).not.toHaveBeenCalled();
+    vi.mocked(findEntryInfo).mockResolvedValue([]);
+    await routes["entries/info"].handler(routeContext({ entries: Array.from({ length: 500 }, (_, index) => entry("posts", `e${index}`)) }));
+    expect(findEntryInfo).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards the collection filter to the library query", async () => {
+    vi.mocked(listLibraryImages).mockResolvedValue({ items: [], total: 0 });
+    await routes.library.handler(routeContext({ filter: "all", collection: "blog_posts" }));
+    expect(listLibraryImages).toHaveBeenCalledWith(expect.objectContaining({ collection: "blog_posts" }));
+  });
+
+  it("rejects library collection slugs that aren't lowercase letters, digits and underscores", async () => {
+    for (const collection of ["Posts", "blog-posts", "posts'--", "", "a".repeat(65)]) {
+      await expect(routes.library.handler(routeContext({ collection }))).rejects.toThrow();
+    }
+    expect(listLibraryImages).not.toHaveBeenCalled();
   });
 });

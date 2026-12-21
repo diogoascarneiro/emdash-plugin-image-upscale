@@ -44,10 +44,16 @@ describe("mergeIndexedUsage", () => {
     expect(untitled?.entries).toEqual([{ collection: "pages", id: "X", title: null }]);
   });
 
-  it("ignores content entries from the plugin's scan and doesn't mutate its input", () => {
-    const others = { entries: [{ collection: "posts", id: "OLD", title: "Old" }], otherReferences: ["Bylines"] };
+  it("adds entries that only link to the file, once, and doesn't mutate its input", () => {
+    const others = {
+      entries: [
+        { collection: "posts", id: "P1", title: "Indexed too" },
+        { collection: "posts", id: "LINKS", title: "Links to the file" },
+      ],
+      otherReferences: ["Bylines"],
+    };
     const merged = mergeIndexedUsage(indexed({ siteSettings: [{ setting: "logo" }] }), others);
-    expect(merged?.entries.map((entry) => entry.id)).toEqual(["P1"]);
+    expect(merged?.entries.map((entry) => entry.id)).toEqual(["P1", "LINKS"]);
     expect(merged?.otherReferences).toEqual(["Bylines", "Site settings"]);
     expect(others.otherReferences).toEqual(["Bylines"]);
   });

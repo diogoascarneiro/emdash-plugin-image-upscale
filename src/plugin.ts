@@ -2,8 +2,9 @@ import { definePlugin } from "emdash";
 import { CLEANUP_TASK_PREFIX, queueAutoUpscale } from "./auto-upscale";
 import { BATCH_STORAGE } from "./batch";
 import { COPIES_STORAGE } from "./copies";
+import { ADMIN_PAGES } from "./index";
 import { TRANSPARENT_STORAGE } from "./transparency";
-import { routes } from "./routes";
+import { mcpTools, routes } from "./routes";
 import { deleteIfUnused } from "./upscale";
 
 export const PLUGIN_STORAGE = { ...BATCH_STORAGE, ...COPIES_STORAGE, ...TRANSPARENT_STORAGE };
@@ -12,7 +13,7 @@ export const PLUGIN_STORAGE = { ...BATCH_STORAGE, ...COPIES_STORAGE, ...TRANSPAR
 export function createPlugin() {
   return definePlugin({
     id: "image-upscale",
-    version: "0.1.0",
+    version: "0.2.0",
     capabilities: ["media:read", "media:bytes:read", "media:write"],
     storage: PLUGIN_STORAGE,
     hooks: {
@@ -32,10 +33,11 @@ export function createPlugin() {
       },
     },
     routes,
+    mcp: { tools: mcpTools },
     admin: {
       // Only checked for presence (switches the page to React); the descriptor's `adminEntry` does the import.
       entry: "emdash-plugin-image-upscale/admin",
-      pages: [{ path: "/", label: "Image upscale", icon: "image" }],
+      pages: ADMIN_PAGES,
     },
   });
 }

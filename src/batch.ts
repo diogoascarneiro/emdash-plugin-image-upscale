@@ -165,7 +165,7 @@ export async function upscaleBatchItem(
     resultMediaId,
   });
   if (!item) return result("skipped", "The image no longer exists.");
-  const plan = planUpscale(item, options.settings.targetMegapixels);
+  const plan = planUpscale(item, options.settings.targetMegapixels, options.settings.upscaler);
   if (!plan.upscale) return result("skipped", SKIP_REASON_LABELS[plan.reason]);
   try {
     const upscaled = await upscaleMedia(ctx, mediaId, {
@@ -291,6 +291,12 @@ async function startJob(
 const mediaIdSchema = z.string().min(1).max(64);
 export const libraryFilterSchema = z.object({
   search: z.string().trim().max(200).default(""),
+  /** Only images used in this collection; the admin offers it when there's more than one. */
+  collection: z
+    .string()
+    .regex(/^[a-z0-9_]+$/)
+    .max(64)
+    .optional(),
   filter: z.enum(LIBRARY_FILTERS).default("candidates"),
   sort: z.enum(["newest", "oldest", "smallest"]).default("newest"),
 });
@@ -299,10 +305,10 @@ export type LibraryFilter = z.infer<typeof libraryFilterSchema>;
 /** The listLibraryImages options behind each library view. */
 export function libraryFilterOptions(
   filter: LibraryFilterName,
-  targetMegapixels: number,
-): Pick<LibraryQuery, "candidatesForMegapixels" | "usage" | "withCopyOnly"> {
+  settings: Pick<UpscaleSettings, "targetMegapixels" | "upscaler">,
+): Pick<LibraryQuery, "candidatesFor" | "usage" | "withCopyOnly"> {
   return {
-    candidatesForMegapixels: filter === "candidates" ? targetMegapixels : undefined,
+    candidatesFor: filter === "candidates" ? { targetMegapixels: settings.targetMegapixels, upscaler: settings.upscaler } : undefined,
     usage: filter === "used-with-copy" ? "used" : filter === "unused" || filter === "unused-with-copy" ? "unused" : undefined,
     withCopyOnly: filter === "used-with-copy" || filter === "unused-with-copy",
   };
@@ -332,10 +338,11 @@ async function listMatching(ctx: PluginContext, filter: LibraryFilter) {
   if (USAGE_INDEX_FILTERS.has(filter.filter) && !(await isUsageIndexComplete())) return { items: [], total: 0, settings };
   const page = await listLibraryImages({
     search: filter.search,
+    collection: filter.collection,
     sort: filter.sort,
     page: 1,
     perPage: MAX_BATCH_IMAGES,
-    ...libraryFilterOptions(filter.filter, settings.targetMegapixels),
+    ...libraryFilterOptions(filter.filter, settings),
   });
   return { items: page.items.map(({ id, filename }) => ({ id, filename })), total: page.total, settings };
 }
@@ -350,7 +357,7 @@ const MATCHING_KINDS: Record<LibraryFilterName, string> = {
 
 function matchingLabel(filter: LibraryFilter, count: number): string {
   const kind = MATCHING_KINDS[filter.filter];
-  return `All ${count} ${kind}${filter.search ? ` matching "${filter.search}"` : ""}`;
+  return `All ${count} ${kind}${filter.collection ? ` in ${filter.collection}` : ""}${filter.search ? ` matching "${filter.search}"` : ""}`;
 }
 
 /** Names the first picked images, falling back to the count when one can't be looked up. */
@@ -397,6 +404,8 @@ export const batchRoutes: Record<string, PluginRoute> = {
     },
   },
   "batch/jobs": {
+    // Explicit because an MCP tool uses it; same as the default.
+    permission: "plugins:manage",
     handler: async (ctx) => {
       const { jobs, results } = batchStorage(ctx);
       await deleteExpiredJobs(jobs, results);

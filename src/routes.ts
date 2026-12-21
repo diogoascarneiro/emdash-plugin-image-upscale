@@ -2,15 +2,25 @@ import { PluginRouteError, type PluginRoute } from "emdash";
 import { z } from "astro/zod";
 import { runAutoUpscale } from "./auto-upscale";
 import { batchRoutes, libraryFilterOptions, libraryFilterSchema, requireQueueConsumer } from "./batch";
-import { AI_GATEWAY_ID_PATTERN, MAX_IMAGES_AT_A_TIME, MAX_TARGET_MEGAPIXELS, publicErrorMessage, USAGE_INDEX_FILTERS } from "./plan";
+import {
+  AI_GATEWAY_ID_PATTERN,
+  MAX_BATCH_IMAGES,
+  MAX_IMAGES_AT_A_TIME,
+  MAX_TARGET_MEGAPIXELS,
+  publicErrorMessage,
+  USAGE_INDEX_FILTERS,
+} from "./plan";
 import { recordCopies } from "./copies";
 import { readSettings } from "./settings";
 import {
   checkImagesReachable,
   deleteMediaIfUnused,
   errorFields,
+  findLinkedFileKeys,
+  findEntryInfo,
   findMediaUsage,
   findUnlinkedCopies,
+  readSiteInfo,
   hasAiBinding,
   isUsageIndexComplete,
   countLibraryImages,
@@ -35,18 +45,47 @@ const librarySchema = libraryFilterSchema.extend({ page: z.number().int().min(1)
 
 const usageSchema = z.object({
   mediaId: mediaIdSchema,
+  /** false: content is only checked for links to the file, for callers that read EmDash's usage index. */
   includeContent: z.boolean().default(true),
   // Replacing an image in posts needs every post, not just the first few.
   entriesPerCollection: z.number().int().min(1).max(MAX_USAGE_ENTRIES).default(20),
 });
 
 const deleteSchema = z.object({ mediaId: mediaIdSchema });
+const imageSchema = z.object({ mediaId: mediaIdSchema });
+const entryInfoSchema = z.object({
+  entries: z
+    .array(
+      z.object({
+        collection: z
+          .string()
+          .regex(/^[a-z0-9_]+$/)
+          .max(64),
+        id: z.string().min(1).max(64),
+      }),
+    )
+    .max(500),
+});
 
 const upscaleSchema = z.object({
   mediaId: mediaIdSchema,
   targetMegapixels: targetSchema,
   deleteOriginal: z.boolean(),
 });
+
+const mcpUpscaleSchema = z.object({
+  mediaId: mediaIdSchema,
+  /** Defaults to the target in Settings. */
+  targetMegapixels: targetSchema.optional(),
+});
+
+const mcpBatchStartSchema = z
+  .object({
+    mediaIds: z.array(mediaIdSchema).min(1).max(MAX_BATCH_IMAGES).optional(),
+    // filter has no default here, so an agent can't start a batch of every candidate by leaving it out.
+    matching: libraryFilterSchema.extend({ filter: libraryFilterSchema.shape.filter.unwrap() }).optional(),
+  })
+  .refine((input) => !input.mediaIds !== !input.matching, "Pass either mediaIds or matching.");
 
 const settingsSchema = z.object({
   autoUpscale: z.boolean(),
@@ -75,17 +114,35 @@ export const routes: Record<string, PluginRoute> = {
       return readSettings(ctx);
     },
   },
+  "site-info": {
+    handler: async () => readSiteInfo(),
+  },
+  "entries/info": {
+    input: entryInfoSchema,
+    handler: async (ctx) => findEntryInfo(entryInfoSchema.parse(ctx.input).entries),
+  },
+  image: {
+    input: imageSchema,
+    handler: async (ctx) => {
+      const { mediaId } = imageSchema.parse(ctx.input);
+      const { items } = await listLibraryImages({ ids: [mediaId], page: 1, perPage: 1 });
+      if (!items[0]) throw new PluginRouteError("NOT_FOUND", "This image doesn't exist any more.", 404);
+      return items[0];
+    },
+  },
   library: {
     input: librarySchema,
+    // Explicit because an MCP tool uses it; same as the default.
+    permission: "plugins:manage",
     handler: async (ctx) => {
-      const { page, search, filter, sort } = librarySchema.parse(ctx.input);
+      const { page, search, collection, filter, sort } = librarySchema.parse(ctx.input);
       const [settings, usageIndexReady] = await Promise.all([readSettings(ctx), isUsageIndexComplete()]);
       // Without a complete index the unused views can't be answered quickly, so they stay empty and the page says why.
       if (USAGE_INDEX_FILTERS.has(filter) && !usageIndexReady) {
         return { items: [], total: 0, perPage: LIBRARY_PAGE_SIZE, usageIndexReady };
       }
-      const options = libraryFilterOptions(filter, settings.targetMegapixels);
-      const result = await listLibraryImages({ page, perPage: LIBRARY_PAGE_SIZE, search, sort, ...options });
+      const options = libraryFilterOptions(filter, settings);
+      const result = await listLibraryImages({ page, perPage: LIBRARY_PAGE_SIZE, search, collection, sort, ...options });
       return { ...result, perPage: LIBRARY_PAGE_SIZE, usageIndexReady };
     },
   },
@@ -100,9 +157,10 @@ export const routes: Record<string, PluginRoute> = {
       ]);
       const counts: Partial<Record<(typeof CLEANUP_STEPS)[number], number>> = {};
       if (usageIndexReady) {
+        const linkedFileKeys = await findLinkedFileKeys();
         for (const filter of CLEANUP_STEPS) {
-          const options = libraryFilterOptions(filter, settings.targetMegapixels);
-          counts[filter] = await countLibraryImages(options);
+          const options = libraryFilterOptions(filter, settings);
+          counts[filter] = await countLibraryImages({ ...options, linkedFileKeys });
         }
       }
       return { counts: usageIndexReady ? counts : null, olderCopiesChecked: olderCopiesChecked ?? null };
@@ -188,4 +246,50 @@ export const routes: Record<string, PluginRoute> = {
     },
   },
   ...batchRoutes,
+  // Agent versions of upscale and batch start: they never delete an original.
+  "mcp/upscale": {
+    input: mcpUpscaleSchema,
+    permission: "plugins:manage",
+    handler: async (ctx) => {
+      const { mediaId, targetMegapixels } = mcpUpscaleSchema.parse(ctx.input);
+      const target = targetMegapixels ?? (await readSettings(ctx)).targetMegapixels;
+      return routes.upscale!.handler({ ...ctx, input: { mediaId, targetMegapixels: target, deleteOriginal: false } });
+    },
+  },
+  "mcp/batch-start": {
+    input: mcpBatchStartSchema,
+    permission: "plugins:manage",
+    handler: async (ctx) => {
+      const { mediaIds, matching } = mcpBatchStartSchema.parse(ctx.input);
+      const selection = mediaIds ? { mediaIds } : { matching };
+      return routes["batch/start"]!.handler({ ...ctx, input: { selection, deleteOriginals: false } });
+    },
+  },
+};
+
+/** For agents: find, upscale and batch, with nothing that deletes. EmDash admins enable them per plugin. */
+export const mcpTools = {
+  find_images: {
+    description:
+      'Lists media library images, 25 a page. filter "candidates" (default) lists images below the target resolution that can be upscaled; "all" lists every image. search matches filenames and the slugs of content using the image.',
+    route: "library",
+    input: librarySchema,
+  },
+  upscale_image: {
+    description:
+      "Upscales one image. Images used in content get a new upscaled copy and keep the original; unused images are replaced in place and the original is kept as a renamed copy. Takes 10–30 seconds.",
+    route: "mcp/upscale",
+    input: mcpUpscaleSchema,
+  },
+  start_batch: {
+    description:
+      "Queues a server batch upscale, by media ids or by a find_images filter (filter is required), and returns the job. Needs the site's upscale queue. Never deletes originals.",
+    route: "mcp/batch-start",
+    input: mcpBatchStartSchema,
+  },
+  batch_jobs: {
+    description: "Lists recent batch jobs with their status and counts of replaced, copied, skipped and failed images.",
+    route: "batch/jobs",
+    input: z.object({}),
+  },
 };

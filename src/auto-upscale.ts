@@ -12,14 +12,14 @@ const AUTO_DELETE_DELAY_MS = 24 * 60 * 60 * 1000;
 export async function queueAutoUpscale(mediaId: string, ctx: PluginContext): Promise<void> {
   const settings = await readSettings(ctx);
   const item = await ctx.media?.get(mediaId);
-  if (!settings.autoUpscale || !item || !planUpscale(item, settings.targetMegapixels).upscale) return;
+  if (!settings.autoUpscale || !item || !planUpscale(item, settings.targetMegapixels, settings.upscaler).upscale) return;
   await sendToQueue([{ kind: "auto", mediaId }]);
 }
 
 export async function runAutoUpscale(mediaId: string, ctx: PluginContext): Promise<void> {
   const settings = await readSettings(ctx);
   const item = await ctx.media?.get(mediaId);
-  if (!settings.autoUpscale || !item || !planUpscale(item, settings.targetMegapixels).upscale) return;
+  if (!settings.autoUpscale || !item || !planUpscale(item, settings.targetMegapixels, settings.upscaler).upscale) return;
   try {
     const result = await upscaleMedia(ctx, mediaId, { deleteOriginal: false, settings, skipIfInUse: true });
     if (settings.autoDeleteOriginal && ctx.cron) {

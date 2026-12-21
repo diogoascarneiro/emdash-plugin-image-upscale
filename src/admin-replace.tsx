@@ -2,7 +2,8 @@ import { Badge, Banner, Button, Checkbox, Dialog, Loader, Radio, Switch, type Ba
 import { CaretDownIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { useEffect, useState, type ReactNode } from "react";
 import { editorUrl, errorMessage, replaceApi } from "./admin-api";
-import { formatDimensions, plural, REVISIONS_NOTE, Thumbnail } from "./admin-shared";
+import { countOf, formatDimensions, LocaleTag, plural, REVISIONS_NOTE, Thumbnail, useSite, type ContentWords } from "./admin-shared";
+import { groupTranslations } from "./translations";
 import { archivedOriginalFilename } from "./plan";
 import { runWithConcurrency } from "./pool";
 import {
@@ -28,14 +29,14 @@ export type ReplaceOutcome = ReplaceSummary | { error: string };
 export type ReplaceResults = Map<string, ReplaceOutcome>;
 
 /** One line for a result row: how many posts changed, and how many still need an editor. */
-export function replaceSummaryText(outcome: ReplaceOutcome): string {
+export function replaceSummaryText(outcome: ReplaceOutcome, words: ContentWords): string {
   if ("error" in outcome) return `Replace failed: ${outcome.error}`;
   const count = (outcomes: PostOutcome[]) => outcome.posts.filter((post) => outcomes.includes(post.outcome)).length;
   const done = count(["published", "draft-saved", "updated", "needs-publishing"]);
   const attention = count(["needs-publishing", "failed"]);
   const drafts = count(["draft-saved"]);
   return [
-    done > 0 ? `✓ Replaced in ${plural(done, "post")}` : "Not replaced",
+    done > 0 ? `✓ Replaced in ${countOf(done, words)}` : "Not replaced",
     drafts > 0 ? `${drafts} saved as ${drafts === 1 ? "a draft" : "drafts"}` : "",
     attention > 0 ? `${attention} need${attention === 1 ? "s" : ""} attention` : "",
   ]
@@ -227,7 +228,15 @@ function postLabel(post: PostPreview): string {
   return `${post.title ?? post.id}${post.locale ? ` (${post.locale})` : ""}`;
 }
 
+/** Posts by collection, in the order each collection first appears. */
+function collectionsOf(posts: PostPreview[]): Array<[string, PostPreview[]]> {
+  const byCollection = new Map<string, PostPreview[]>();
+  for (const post of posts) byCollection.set(post.collection, [...(byCollection.get(post.collection) ?? []), post]);
+  return [...byCollection];
+}
+
 function PostChecklist({ posts, selected, onChange, publish, header = true }: PostChecklistProps) {
+  const site = useSite();
   const count = posts.filter((post) => selected.has(postKey(post))).length;
   const toggle = (key: string, checked: boolean) => {
     const next = new Set(selected);
@@ -247,43 +256,53 @@ function PostChecklist({ posts, selected, onChange, publish, header = true }: Po
           />
         </div>
       )}
-      <ul className="grid divide-y divide-kumo-line">
-        {posts.map((post) => {
-          const key = postKey(post);
-          const ticked = selected.has(key);
-          const note = ticked ? postNote(post, publish) : undefined;
-          return (
-            <li key={key} className="grid gap-0.5 px-3 py-2">
-              <span className="flex min-w-0 items-center gap-2">
-                <Checkbox
-                  aria-label={`Replace in ${postLabel(post)}`}
-                  checked={ticked}
-                  onCheckedChange={(checked) => toggle(key, checked === true)}
-                />
-                <PostLink {...post} />
-                {post.locale && (
-                  <span className="shrink-0 rounded border border-kumo-line px-1 text-xs text-kumo-subtle">{post.locale}</span>
-                )}
-                <Badge className="ml-auto shrink-0" variant={STATE_LABELS[post.state].variant}>
-                  {STATE_LABELS[post.state].label}
-                </Badge>
-              </span>
-              {note && <span className="pl-7 text-xs text-kumo-warning">{note}</span>}
-            </li>
-          );
-        })}
-      </ul>
+      {collectionsOf(posts).map(([collection, inCollection]) => (
+        <div key={collection}>
+          {site.collectionLabel(collection) && (
+            <div className="border-b border-kumo-line px-3 py-1 text-xs font-medium text-kumo-subtle">
+              {site.collectionLabel(collection)}
+            </div>
+          )}
+          <ul className="grid divide-y divide-kumo-line">
+            {groupTranslations(inCollection, site.defaultLocale)
+              .flatMap(({ main, translations }) => [main, ...translations].map((post) => ({ post, isTranslation: post !== main })))
+              .map(({ post, isTranslation }) => {
+                const key = postKey(post);
+                const ticked = selected.has(key);
+                const note = ticked ? postNote(post, publish) : undefined;
+                return (
+                  <li key={key} className={`grid gap-0.5 py-2 pr-3 ${isTranslation ? "pl-8" : "pl-3"}`}>
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Checkbox
+                        aria-label={`Replace in ${postLabel(post)}`}
+                        checked={ticked}
+                        onCheckedChange={(checked) => toggle(key, checked === true)}
+                      />
+                      <PostLink {...post} />
+                      <LocaleTag locale={post.locale} />
+                      <Badge className="ml-auto shrink-0" variant={STATE_LABELS[post.state].variant}>
+                        {STATE_LABELS[post.state].label}
+                      </Badge>
+                    </span>
+                    {note && <span className="pl-7 text-xs text-kumo-warning">{note}</span>}
+                  </li>
+                );
+              })}
+          </ul>
+        </div>
+      ))}
     </div>
   );
 }
 
 function ReplaceOptionsFields({ plan, single }: { plan: ReplacePlan; single?: ReplacePair }) {
+  const { words } = useSite();
   const unticked = single ? plan.postsOf(single.original.id).length - plan.pickedOf(single.original.id).length : 0;
   return (
     <div className="grid gap-3 text-sm">
       {plan.hasPublishChoice && (
         <Radio.Group
-          legend="Published posts"
+          legend={`Published ${words.many}`}
           value={plan.publish}
           onValueChange={(value) => plan.setPublish(value === "draft" ? "draft" : "publish")}
         >
@@ -293,7 +312,7 @@ function ReplaceOptionsFields({ plan, single }: { plan: ReplacePlan; single?: Re
       )}
       {unticked > 0 ? (
         <p className="text-kumo-subtle">
-          The old image is kept: {plural(unticked, "unticked post")} still {unticked === 1 ? "uses" : "use"} it.
+          The old image is kept: {unticked} unticked {unticked === 1 ? words.one : words.many} still {unticked === 1 ? "uses" : "use"} it.
         </p>
       ) : (
         <div className="grid gap-1">
@@ -302,7 +321,9 @@ function ReplaceOptionsFields({ plan, single }: { plan: ReplacePlan; single?: Re
             checked={plan.keepOriginal}
             onCheckedChange={plan.setKeepOriginal}
           />
-          {!plan.keepOriginal && !single && plan.someKept && <span className="text-kumo-subtle">Images with unticked posts are kept.</span>}
+          {!plan.keepOriginal && !single && plan.someKept && (
+            <span className="text-kumo-subtle">Images with unticked {words.many} are kept.</span>
+          )}
           {plan.deleting && <span className="text-kumo-subtle">{REVISIONS_NOTE}</span>}
           {plan.deleting && (
             <Checkbox
@@ -317,23 +338,24 @@ function ReplaceOptionsFields({ plan, single }: { plan: ReplacePlan; single?: Re
   );
 }
 
-function confirmTitle(plan: ReplacePlan): string {
-  return `Replace in ${plural(plan.pickedCount, "post")}${plan.publishCount > 0 ? ` and publish ${plan.publishCount} of them` : ""}?`;
+function confirmTitle(plan: ReplacePlan, words: ContentWords): string {
+  return `Replace in ${countOf(plan.pickedCount, words)}${plan.publishCount > 0 ? ` and publish ${plan.publishCount} of them` : ""}?`;
 }
 
 function PreviewState({ preview }: { preview: LoadedPreview | undefined }) {
+  const { words } = useSite();
   if (!preview) {
     return (
       <span className="flex items-center gap-2 text-sm text-kumo-subtle">
-        <Loader size="sm" aria-hidden /> Finding the posts that use it…
+        <Loader size="sm" aria-hidden /> Finding the {words.many} that use it…
       </span>
     );
   }
-  if ("error" in preview) return <Banner variant="error" title="Couldn't find the posts" description={preview.error} />;
+  if ("error" in preview) return <Banner variant="error" title={`Couldn't find the ${words.many}`} description={preview.error} />;
   if (preview.posts.length === 0) {
     return (
       <p className="text-sm text-kumo-subtle">
-        No posts use this image.
+        No {words.many} use this image.
         {preview.otherReferences.length > 0 && ` It's used by: ${preview.otherReferences.join(", ")}. Change those by hand.`}
       </p>
     );
@@ -355,11 +377,12 @@ export function InlineReplace({ pair, actions }: InlineReplaceProps) {
   const preview = plan.previews.get(id);
   const posts = plan.postsOf(id);
   const result = plan.results?.get(id);
+  const { words } = useSite();
 
   return (
-    <section className="grid gap-3 border-t border-kumo-hairline pt-3" aria-label="Replace in posts">
+    <section className="grid gap-3 border-t border-kumo-hairline pt-3" aria-label={`Replace in ${words.area}`}>
       <h3 className="text-sm font-semibold">
-        Replace in posts {posts.length > 0 && <span className="font-normal text-kumo-subtle">· used in {posts.length}</span>}
+        Replace in {words.area} {posts.length > 0 && <span className="font-normal text-kumo-subtle">· used in {posts.length}</span>}
       </h3>
       {result ? (
         <SummaryView pair={pair} result={result} />
@@ -383,7 +406,7 @@ export function InlineReplace({ pair, actions }: InlineReplaceProps) {
       <div className="flex flex-wrap gap-2">
         {result && !("error" in result) && result.remaining.entries.length > 0 && (
           <Button variant="secondary" onClick={plan.restart}>
-            Replace in the other posts…
+            Replace in the other {words.many}…
           </Button>
         )}
         {!result && posts.length > 0 && (
@@ -392,7 +415,7 @@ export function InlineReplace({ pair, actions }: InlineReplaceProps) {
             disabled={plan.pickedCount === 0 || (plan.deleting && !plan.deleteConfirmed)}
             onClick={() => setConfirmOpen(true)}
           >
-            Replace in {plural(plan.pickedCount, "post")}…
+            Replace in {countOf(plan.pickedCount, words)}…
           </Button>
         )}
         {actions}
@@ -400,10 +423,10 @@ export function InlineReplace({ pair, actions }: InlineReplaceProps) {
 
       <Dialog.Root open={confirmOpen} onOpenChange={(next) => !next && !plan.running && setConfirmOpen(false)}>
         <Dialog className="w-full max-w-md p-6" size="sm">
-          <Dialog.Title className="text-lg font-semibold">{confirmTitle(plan)}</Dialog.Title>
+          <Dialog.Title className="text-lg font-semibold">{confirmTitle(plan, words)}</Dialog.Title>
           <Dialog.Description className="mt-2 text-sm text-kumo-subtle">
             {pair.original.filename} → {pair.copy.filename} ({formatDimensions(pair.copy.width, pair.copy.height)}). Alt text and captions
-            stay.{plan.deleting ? " The old image is deleted once nothing uses it." : ""}
+            are unchanged.{plan.deleting ? " The old image is deleted once nothing uses it." : ""}
           </Dialog.Description>
           <div className="mt-6 flex justify-end gap-2">
             <Button variant="secondary" disabled={plan.running} onClick={() => setConfirmOpen(false)}>
@@ -430,11 +453,12 @@ function PairGroup({ pair, plan }: { pair: ReplacePair; plan: ReplacePlan }) {
   const selected = plan.selected.get(id) ?? new Set<string>();
   const count = plan.pickedOf(id).length;
   const listId = `replace-posts-${id}`;
+  const { words } = useSite();
   return (
     <li className="grid gap-2 py-2">
       <div className="flex min-w-0 items-center gap-2 text-sm">
         <Checkbox
-          aria-label={`Replace ${pair.original.filename} in all its posts`}
+          aria-label={`Replace ${pair.original.filename} in all its ${words.many}`}
           checked={posts.length > 0 && count === posts.length}
           indeterminate={count > 0 && count < posts.length}
           disabled={posts.length === 0}
@@ -450,11 +474,11 @@ function PairGroup({ pair, plan }: { pair: ReplacePair; plan: ReplacePlan }) {
           className="ml-auto shrink-0"
           aria-expanded={open}
           aria-controls={listId}
-          aria-label={`Show the posts that use ${pair.original.filename}, ${count} of ${posts.length} selected`}
+          aria-label={`Show the ${words.many} that use ${pair.original.filename}, ${count} of ${posts.length} selected`}
           disabled={posts.length === 0}
           onClick={() => setOpen((value) => !value)}
         >
-          {count} of {plural(posts.length, "post")} {open ? <CaretDownIcon aria-hidden /> : <CaretRightIcon aria-hidden />}
+          {count} of {countOf(posts.length, words)} {open ? <CaretDownIcon aria-hidden /> : <CaretRightIcon aria-hidden />}
         </Button>
       </div>
       {posts.length === 0 && <PreviewState preview={plan.previews.get(id)} />}
@@ -485,6 +509,7 @@ export function ReplaceDialog({ pairs, open, onClose, onReplaced }: ReplaceDialo
   const plan = useReplacePlan(pairs, open);
   const single = pairs.length === 1 ? pairs[0] : undefined;
   const results = plan.results;
+  const { words } = useSite();
 
   return (
     <Dialog.Root open={open} onOpenChange={(next) => !next && !plan.running && onClose()} disablePointerDismissal>
@@ -493,8 +518,8 @@ export function ReplaceDialog({ pairs, open, onClose, onReplaced }: ReplaceDialo
           {results
             ? "Replace finished"
             : single
-              ? `Replace ${single.original.filename} in posts`
-              : `Replace ${plural(pairs.length, "image")} in posts`}
+              ? `Replace ${single.original.filename} in ${words.area}`
+              : `Replace ${plural(pairs.length, "image")} in ${words.area}`}
         </Dialog.Title>
 
         {results ? (
@@ -513,8 +538,8 @@ export function ReplaceDialog({ pairs, open, onClose, onReplaced }: ReplaceDialo
           <div className="mt-2 grid gap-3 text-sm">
             <Dialog.Description className="text-kumo-subtle">
               {single
-                ? `${single.original.filename} → ${single.copy.filename} (${formatDimensions(single.copy.width, single.copy.height)}). Alt text and captions stay.`
-                : "Untick any post, or a whole image, to leave it as it is. Alt text and captions stay."}
+                ? `${single.original.filename} → ${single.copy.filename} (${formatDimensions(single.copy.width, single.copy.height)}). Alt text and captions are unchanged.`
+                : `Untick any ${words.one}, or a whole image, to leave it as it is. Alt text and captions are unchanged.`}
             </Dialog.Description>
             {single ? (
               <>
@@ -560,7 +585,7 @@ export function ReplaceDialog({ pairs, open, onClose, onReplaced }: ReplaceDialo
                 disabled={plan.loading || plan.pickedCount === 0 || (plan.deleting && !plan.deleteConfirmed)}
                 onClick={() => void plan.run().then(onReplaced)}
               >
-                Replace in {plural(plan.pickedCount, "post")}
+                Replace in {countOf(plan.pickedCount, words)}
               </Button>
             </>
           )}
@@ -582,10 +607,11 @@ interface ReplaceBarProps {
 export function ReplaceBar({ selected, pairs, onClear, onReplaced }: ReplaceBarProps) {
   const [open, setOpen] = useState(false);
   const [replaced, setReplaced] = useState(false);
+  const { words } = useSite();
   return (
     <section
       className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4"
-      aria-label="Replace in posts"
+      aria-label={`Replace in ${words.area}`}
     >
       <div className="flex items-center gap-3">
         <span className="font-semibold">{plural(selected, "selected image")}</span>
@@ -594,7 +620,7 @@ export function ReplaceBar({ selected, pairs, onClear, onReplaced }: ReplaceBarP
         </Button>
       </div>
       <Button variant="primary" disabled={pairs.length === 0} onClick={() => setOpen(true)}>
-        Replace in posts…
+        Replace in {words.area}…
       </Button>
       {pairs.length < selected && (
         <p className="basis-full text-sm text-kumo-warning">

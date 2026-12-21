@@ -19,14 +19,17 @@ import {
 } from "@cloudflare/kumo";
 import { ArrowLeftIcon, ArrowSquareOutIcon, CaretRightIcon, CheckCircleIcon, ImagesIcon } from "@phosphor-icons/react";
 import { apiFetch, parseApiResponse } from "emdash/plugin-utils";
-import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "react";
 import { callRoute, editorUrl, errorMessage } from "./admin-api";
 import { runWithConcurrency } from "./pool";
 import { BatchBar, BatchJobsTab, BatchRunPage, useJobsOverview } from "./admin-batch";
+import { pluginPageUrl } from "./batch-run";
 import { DeleteBar, LinkOlderCopies } from "./admin-cleanup";
 import { ReplaceBar, ReplaceDialog, type ReplacePair } from "./admin-replace";
 import { InlineReplace } from "./admin-replace";
 import {
+  CollectionTag,
+  ExternalLink,
   fallBackToOriginal,
   fileType,
   formatBytes,
@@ -36,8 +39,12 @@ import {
   ImagesReachableBanner,
   MediaFigure,
   REVISIONS_NOTE,
+  SiteProvider,
   thumbnailUrl,
   UsedInList,
+  useSite,
+  useSiteInfo,
+  type ContentWords,
 } from "./admin-shared";
 import {
   archivedOriginalFilename,
@@ -49,6 +56,9 @@ import {
   MAX_TARGET_MEGAPIXELS,
   planUpscale,
   AI_GATEWAY_ID_PATTERN,
+  CLOUDFLARE_WEBP_MAX_SIDE,
+  MAX_OUTPUT_SIDE,
+  MAX_SCALE,
   SKIP_REASON_LABELS,
   USAGE_INDEX_FILTERS,
   type LibraryFilterName,
@@ -57,11 +67,12 @@ import {
   type Upscaler,
   type UpscaleSettings,
 } from "./plan";
-import type { LibraryImage, LibraryPage, LibrarySort, MediaUsage, UpscaleResult } from "./upscale";
+import type { LibraryImage, LibraryPage, LibrarySort, MediaPreview, MediaUsage, UpscaleResult } from "./upscale";
 import { findUsage, type ResolvedUsage, type UsageIndexResponse } from "./usage-index";
 
 const THUMBNAIL_WIDTH = 80;
 const PREVIEW_WIDTH = 640;
+const CLOUDFLARE_UPSCALE_DOCS = "https://developers.cloudflare.com/images/optimization/features/#upscale";
 const SEARCH_DEBOUNCE_MS = 300;
 
 function skipBadgeLabel(reason: SkipReason, targetMegapixels: number): string {
@@ -133,22 +144,23 @@ export interface CleanupSummary {
   olderCopiesChecked: { checkedAt: string; linked: number } | null;
 }
 
-const CLEANUP_STEP_LABELS: Partial<Record<LibraryFilterName, string>> = {
-  "used-with-copy": "1 · Replace in posts",
-  "unused-with-copy": "2 · Delete replaced",
-  unused: "Unused images",
-};
-const CLEANUP_STEP_DESCRIPTIONS: Partial<Record<LibraryFilterName, string>> = {
-  "used-with-copy": "Originals still used in posts that have an upscaled copy. Replace them, and they move to step 2.",
-  "unused-with-copy": "Originals nothing uses any more, with an upscaled copy. Delete them once you've checked them.",
-  unused: "Images nothing uses, with or without an upscaled copy.",
-};
+function cleanupStepLabel(step: LibraryFilterName, words: ContentWords): string {
+  if (step === "used-with-copy") return `1 · Replace in ${words.area}`;
+  return step === "unused-with-copy" ? "2 · Ready to delete" : "Unused images";
+}
+
+function cleanupStepDescription(step: LibraryFilterName, words: ContentWords): string {
+  if (step === "used-with-copy")
+    return `Originals still shown or linked in ${words.area}, with an upscaled copy ready. Replace them, and they move to step 2.`;
+  if (step === "unused-with-copy") return "Originals nothing uses any more, with an upscaled copy. Delete them once you've checked them.";
+  return step === "unused" ? "Images nothing uses, with or without an upscaled copy." : "";
+}
 
 function CleanupStepLabel({ step, summary }: { step: LibraryFilterName; summary: CleanupSummary | null }) {
   const count = summary?.counts?.[step];
   return (
     <span className="flex items-center gap-1.5">
-      {CLEANUP_STEP_LABELS[step]}
+      {cleanupStepLabel(step, useSite().words)}
       {count !== undefined && <Badge variant="outline">{count.toLocaleString()}</Badge>}
     </span>
   );
@@ -161,8 +173,15 @@ function CleanupStepLabel({ step, summary }: { step: LibraryFilterName; summary:
 interface LibraryQuery {
   page: number;
   search: string;
+  /** A collection slug, or "" for all. */
+  collection: string;
   filter: LibraryFilterName;
   sort: LibrarySort;
+}
+
+/** The library route's input: the collection is left out when it's "all". */
+function libraryFilter({ search, collection, filter, sort }: LibraryQuery) {
+  return { search, filter, sort, ...(collection ? { collection } : {}) };
 }
 
 type LibraryResponse = LibraryPage & { perPage: number; usageIndexReady: boolean };
@@ -173,6 +192,8 @@ interface LibraryTabProps {
   query: LibraryQuery;
   onQueryChange: (query: LibraryQuery) => void;
   onSelect: (image: LibraryImage) => void;
+  /** The link that opens an image, so rows can be opened in a new tab. */
+  imageHref: (image: LibraryImage) => string;
   /** Picked images for a batch, by id, with their filenames. Kept while the search changes. */
   selection: Map<string, string>;
   onSelectionChange: (selection: Map<string, string>) => void;
@@ -241,16 +262,18 @@ function useRowUsage(ids: string[], enabled: boolean, refreshKey: number): Map<s
 }
 
 function RowUsage({ usage }: { usage: RowUsageEntry | undefined }) {
+  const { words } = useSite();
   if (!usage) return <Loader size="sm" aria-label="Loading where it's used" />;
   if ("error" in usage) return <span className="text-sm text-kumo-subtle">Couldn't load</span>;
   const [first] = usage.entries;
-  if (!first) return <span className="text-sm text-kumo-subtle">Not in posts (SEO, widgets or settings)</span>;
+  if (!first) return <span className="text-sm text-kumo-subtle">Not shown in {words.area}: linked, or in SEO, widgets or settings</span>;
   const others = usage.entries.length - 1;
   return (
     <span className="flex max-w-xs items-center gap-1 text-sm">
       <a href={editorUrl(first.collection, first.id)} target="_blank" rel="noopener noreferrer" className="truncate text-kumo-link">
         {first.title ?? first.id}
       </a>
+      <CollectionTag collection={first.collection} />
       {(others > 0 || usage.more) && (
         <span className="shrink-0 text-kumo-subtle">
           +{others}
@@ -266,12 +289,39 @@ function stopRowClick(event: SyntheticEvent) {
   event.stopPropagation();
 }
 
+/** A plain click opens the image in place; middle, Ctrl or Cmd click open it in a new tab like any link. */
+function ImageLink({ href, onOpen, children }: { href: string; onOpen: () => void; children: ReactNode }) {
+  const open = (event: MouseEvent<HTMLAnchorElement>) => {
+    event.stopPropagation();
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    onOpen();
+  };
+  return (
+    <a href={href} onClick={open} className="truncate font-medium text-kumo-default hover:underline">
+      {children}
+    </a>
+  );
+}
+
+/** True once `active` has lasted `delayMs`, so quick loads don't flash a spinner. */
+function useDelayed(active: boolean, delayMs: number): boolean {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (!active) return setShown(false);
+    const timer = setTimeout(() => setShown(true), delayMs);
+    return () => clearTimeout(timer);
+  }, [active, delayMs]);
+  return shown;
+}
+
 function LibraryTab({
   view,
   settings,
   query,
   onQueryChange,
   onSelect,
+  imageHref,
   selection,
   onSelectionChange,
   pairsSeen,
@@ -299,11 +349,13 @@ function LibraryTab({
     return () => clearTimeout(timer);
   }, [searchText, query, onQueryChange]);
 
-  const { page, search, filter, sort } = query;
+  const { page, search, collection, filter, sort } = query;
+  const site = useSite();
+  const slowLoad = useDelayed(loading && !!data, 250);
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    callRoute<LibraryResponse>("library", { page, search, filter, sort })
+    callRoute<LibraryResponse>("library", { page, ...libraryFilter(query) })
       .then((result) => {
         if (cancelled) return;
         // After upscales shrink the candidate list, the current page can end up past the last one.
@@ -319,7 +371,7 @@ function LibraryTab({
     return () => {
       cancelled = true;
     };
-  }, [page, search, filter, sort, refreshKey]);
+  }, [page, search, collection, filter, sort, refreshKey]);
 
   const action = selectionAction(filter);
   const cleanup = action === "delete";
@@ -327,7 +379,8 @@ function LibraryTab({
   const usageIndexMissing = USAGE_INDEX_FILTERS.has(filter) && data?.usageIndexReady === false;
   // Delete views can pick any image, the replace view originals with a copy, the others images that can be upscaled.
   const canSelect = (image: LibraryImage) =>
-    action === "delete" || (action === "replace" ? image.copy !== null : planUpscale(image, settings.targetMegapixels).upscale);
+    action === "delete" ||
+    (action === "replace" ? image.copy !== null : planUpscale(image, settings.targetMegapixels, settings.upscaler).upscale);
   for (const image of data?.items ?? []) if (image.copy) pairsSeen.set(image.id, { original: image, copy: image.copy });
   const rowUsage = useRowUsage(
     (data?.items ?? []).map((image) => image.id),
@@ -371,19 +424,27 @@ function LibraryTab({
             onValueChange={(value) => onQueryChange({ ...query, page: 1, filter: viewFilter(view, value) })}
             tabs={VIEW_FILTERS.cleanup.map((step) => ({ value: step, label: <CleanupStepLabel step={step} summary={cleanupSummary} /> }))}
           />
-          <p className="text-sm text-kumo-subtle">{CLEANUP_STEP_DESCRIPTIONS[filter] ?? ""}</p>
+          <p className="text-sm text-kumo-subtle">{cleanupStepDescription(filter, site.words)}</p>
         </div>
       )}
       <div className="flex flex-wrap items-end gap-3">
         <div className="min-w-0 flex-1">
           <Input
-            aria-label="Search by filename"
-            placeholder="Search by filename…"
+            aria-label="Search by filename or slug"
+            placeholder="Search by filename or slug…"
             className="w-full"
             value={searchText}
             onChange={(event) => setSearchText(event.target.value)}
           />
         </div>
+        {site.collections.length > 1 && (
+          <Select
+            aria-label="Content type"
+            value={collection}
+            onValueChange={(value) => onQueryChange({ ...query, page: 1, collection: typeof value === "string" ? value : "" })}
+            items={{ "": "All content types", ...Object.fromEntries(site.collections.map((type) => [type.slug, type.label])) }}
+          />
+        )}
         {view === "library" && (
           <Select
             aria-label="Filter"
@@ -414,7 +475,7 @@ function LibraryTab({
         ) : cleanup ? (
           <DeleteBar
             selection={selection}
-            matching={allMatching && data ? { filter: { search, filter, sort }, total: data.total } : null}
+            matching={allMatching && data ? { filter: libraryFilter(query), total: data.total } : null}
             imagesAtATime={settings.imagesAtATime}
             onClear={clearSelection}
             onDeleted={() => {
@@ -425,7 +486,7 @@ function LibraryTab({
         ) : (
           <BatchBar
             selection={selection}
-            matching={allMatching && data ? { filter: { search, filter, sort }, total: data.total } : null}
+            matching={allMatching && data ? { filter: libraryFilter(query), total: data.total } : null}
             settings={settings}
             queueEnabled={queueEnabled}
             onClear={clearSelection}
@@ -452,7 +513,13 @@ function LibraryTab({
       ) : usageIndexMissing ? null : data && data.items.length === 0 ? (
         <Empty
           icon={<ImagesIcon size={32} />}
-          title={search ? `No images match "${search}"` : EMPTY_TITLES[filter]}
+          title={
+            search
+              ? `No images match "${search}"`
+              : collection
+                ? `No images used in ${site.collectionLabel(collection) ?? collection}`
+                : EMPTY_TITLES[filter]
+          }
           description={
             filter === "candidates"
               ? `Every image is already at ${settings.targetMegapixels} MP or can't be upscaled. Switch to "All images" to see them.`
@@ -472,7 +539,16 @@ function LibraryTab({
                 </Button>
               </p>
             )}
-            <Table aria-busy={loading}>
+            {/* Always rendered, so screen readers announce the text when it appears. */}
+            <span className="sr-only" role="status">
+              {slowLoad ? "Loading images…" : ""}
+            </span>
+            {slowLoad && (
+              <span className="flex items-center gap-2 text-sm text-kumo-subtle" aria-hidden>
+                <Loader size="sm" /> Loading images…
+              </span>
+            )}
+            <Table aria-busy={loading} className={slowLoad ? "opacity-50" : undefined}>
               <Table.Header>
                 <Table.Row>
                   <Table.Head>
@@ -513,7 +589,7 @@ function LibraryTab({
               </Table.Header>
               <Table.Body>
                 {data.items.map((image) => {
-                  const plan = planUpscale(image, settings.targetMegapixels);
+                  const plan = planUpscale(image, settings.targetMegapixels, settings.upscaler);
                   return (
                     <Table.Row key={image.id} className="group cursor-pointer" onClick={() => openImage(image)}>
                       <Table.Cell>
@@ -539,10 +615,10 @@ function LibraryTab({
                                   <RowThumbnail image={image.copy} />
                                 </>
                               )}
-                              <span className="grid min-w-0 max-w-xs gap-0.5">
-                                <span className="truncate font-medium" title={image.filename}>
+                              <span className="grid min-w-0 max-w-xs gap-0.5" title={image.filename}>
+                                <ImageLink href={imageHref(image)} onOpen={() => openImage(image)}>
                                   {image.filename}
-                                </span>
+                                </ImageLink>
                                 <span className="text-xs text-kumo-subtle tabular-nums">
                                   {formatDimensions(image.width, image.height)}
                                   {image.copy && ` → ${formatDimensions(image.copy.width, image.copy.height)}`}
@@ -562,10 +638,10 @@ function LibraryTab({
                             <RowThumbnail image={image} />
                           </Table.Cell>
                           <Table.Cell>
-                            <div className="grid max-w-xs gap-0.5">
-                              <span className="truncate font-medium" title={image.filename}>
+                            <div className="grid max-w-xs gap-0.5" title={image.filename}>
+                              <ImageLink href={imageHref(image)} onOpen={() => openImage(image)}>
                                 {image.filename}
-                              </span>
+                              </ImageLink>
                               <span className="flex items-center gap-2 text-xs text-kumo-subtle">
                                 {fileType(image.mimeType)} · {formatBytes(image.size)}
                                 {isArchivedOriginal(image.filename) && <Badge variant="secondary">Kept original</Badge>}
@@ -613,7 +689,7 @@ function LibraryTab({
                               {image.copy && (
                                 <span className="flex items-center gap-2" onClick={stopRowClick} onKeyDown={stopRowClick}>
                                   <RowThumbnail image={image.copy} />
-                                  <span className="grid max-w-[14rem] gap-0.5">
+                                  <span className="grid max-w-60 gap-0.5">
                                     <a
                                       href={image.copy.fileUrl}
                                       target="_blank"
@@ -695,21 +771,15 @@ function LibraryTab({
 const DETAIL_USAGE_SHOWN = 5;
 
 function DetailUsage({ usage }: { usage: ResolvedUsage }) {
+  const { words } = useSite();
   const places = usage.entries.length + usage.otherReferences.length;
-  const hidden = usage.entries.length - DETAIL_USAGE_SHOWN;
   return (
     <div className="grid gap-1">
       <p className="font-medium">
         Used in {places}
         {usage.hasMoreEntries ? "+" : ""} {places === 1 && !usage.hasMoreEntries ? "place" : "places"}
       </p>
-      {usage.entries.length > 0 && <UsedInList entries={usage.entries.slice(0, DETAIL_USAGE_SHOWN)} />}
-      {(hidden > 0 || usage.hasMoreEntries) && (
-        <p className="text-kumo-subtle">
-          and {Math.max(hidden, 0)}
-          {usage.hasMoreEntries ? "+" : ""} more posts
-        </p>
-      )}
+      {usage.entries.length > 0 && <UsedInList entries={usage.entries} limit={DETAIL_USAGE_SHOWN} more={usage.hasMoreEntries} />}
       {usage.otherReferences.length > 0 && (
         <p className="text-kumo-subtle">
           {usage.entries.length > 0 ? "Also: " : ""}
@@ -717,8 +787,10 @@ function DetailUsage({ usage }: { usage: ResolvedUsage }) {
         </p>
       )}
       <p className="text-kumo-subtle">
-        The upscale is saved as a new image and this one stays.
-        {usage.entries.length > 0 ? " You can swap it into these posts on the next screen." : " Insert the new image where you need it."}
+        The upscale is saved as a new image, and this one is kept.
+        {usage.entries.length > 0
+          ? ` You can swap it into these ${words.many} on the next screen.`
+          : " Insert the new image where you need it."}
       </p>
     </div>
   );
@@ -746,6 +818,71 @@ function useElapsedSeconds(running: boolean): number {
   return seconds;
 }
 
+/** Original and upscaled copy at the same size, split by a slider, so the difference in sharpness shows. */
+function CompareSlider({ before, after }: { before: MediaPreview; after: MediaPreview }) {
+  const [position, setPosition] = useState(50);
+  const ratio = after.width && after.height ? `${after.width} / ${after.height}` : undefined;
+  return (
+    <div className="grid gap-2">
+      <div className="relative overflow-hidden rounded-md bg-kumo-tint" style={{ aspectRatio: ratio }}>
+        <img
+          src={thumbnailUrl(after.fileUrl, after.mimeType, PREVIEW_WIDTH * 2)}
+          onError={(event) => fallBackToOriginal(event, after.fileUrl)}
+          alt={`Upscaled copy: ${after.filename}`}
+          className="absolute inset-0 h-full w-full object-contain"
+        />
+        {/* The original's own file, stretched by the browser, as it looks on a high-resolution screen today. */}
+        <img
+          src={before.fileUrl}
+          alt={`Original: ${before.filename}`}
+          className="absolute inset-0 h-full w-full object-contain"
+          style={{ clipPath: `inset(0 ${100 - position}% 0 0)` }}
+        />
+        <span
+          className="pointer-events-none absolute inset-y-0 w-0.5 bg-kumo-base shadow-lg"
+          style={{ left: `${position}%` }}
+          aria-hidden
+        />
+      </div>
+      <input
+        type="range"
+        min={0}
+        max={100}
+        value={position}
+        onChange={(event) => setPosition(Number(event.target.value))}
+        aria-label="Compare: drag left to see more of the upscaled copy"
+        aria-valuetext={`${position}% original, ${100 - position}% upscaled copy`}
+        className="w-full"
+      />
+      <div className="flex justify-between gap-2 text-xs text-kumo-subtle tabular-nums">
+        <span>Before · {formatDimensions(before.width, before.height)}</span>
+        <span>After · {formatDimensions(after.width, after.height)}</span>
+      </div>
+    </div>
+  );
+}
+
+/** Shown in place of the preview when the image already has an upscaled copy. */
+function CopyComparison({ original, copy, usedIn }: { original: LibraryImage; copy: MediaPreview; usedIn: number }) {
+  const [replacing, setReplacing] = useState(false);
+  const { words } = useSite();
+  return (
+    <div className="grid gap-3">
+      <p className="text-sm font-medium">Already has an upscaled copy</p>
+      <CompareSlider before={original} after={copy} />
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        {usedIn > 0 && (
+          <Button size="sm" variant="primary" onClick={() => setReplacing(true)}>
+            Replace in {words.area}…
+          </Button>
+        )}
+        <ExternalLink href={copy.fileUrl}>Open copy</ExternalLink>
+      </div>
+      {replacing && <ReplaceDialog pairs={[{ original, copy }]} open onClose={() => setReplacing(false)} onReplaced={() => undefined} />}
+    </div>
+  );
+}
+
 interface CompletedUpscale {
   image: LibraryImage;
   result: UpscaleResult;
@@ -756,11 +893,12 @@ interface CompletedUpscale {
 interface ImageDetailProps {
   image: LibraryImage;
   settings: UpscaleSettings;
+  backLabel: string;
   onBack: () => void;
   onDone: (completed: CompletedUpscale) => void;
 }
 
-function ImageDetail({ image, settings, onBack, onDone }: ImageDetailProps) {
+function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetailProps) {
   const [usage, setUsage] = useState<ResolvedUsage | null>(null);
   const [usageError, setUsageError] = useState<string | null>(null);
   const [target, setTarget] = useState(settings.targetMegapixels);
@@ -793,7 +931,7 @@ function ImageDetail({ image, settings, onBack, onDone }: ImageDetailProps) {
   // Mirrors the server, which re-checks usage and makes the final call.
   const replaces = !!usage && !inUse;
   const deleteOriginal = replaces && !keepOriginal;
-  const plan = planUpscale(image, target);
+  const plan = planUpscale(image, target, settings.upscaler);
   const format = OUTPUT_FORMAT_LABELS[effectiveOutputFormat(settings)];
 
   const run = useCallback(async () => {
@@ -817,7 +955,7 @@ function ImageDetail({ image, settings, onBack, onDone }: ImageDetailProps) {
 
   const confirmTitle = deleteOriginal ? "Upscale and delete the original?" : "Replace this image with an upscaled copy?";
   const outcomes = [
-    "Same media item: id, alt text and caption stay",
+    "Same media item: id, alt text and caption are unchanged",
     deleteOriginal ? "The original file is permanently deleted" : `Original kept as "${archivedOriginalFilename(image.filename)}"`,
     ...(deleteOriginal ? [REVISIONS_NOTE] : []),
   ];
@@ -826,10 +964,10 @@ function ImageDetail({ image, settings, onBack, onDone }: ImageDetailProps) {
     <div className="grid gap-4">
       <div className="flex min-w-0 items-center gap-2 text-sm">
         <Button variant="ghost" size="sm" icon={ArrowLeftIcon} onClick={onBack}>
-          Media library
+          {backLabel}
         </Button>
         <span className="text-kumo-subtle">/</span>
-        <h2 className="truncate font-semibold" title={image.filename}>
+        <h2 className="truncate text-sm font-semibold" title={image.filename}>
           {image.filename}
         </h2>
       </div>
@@ -838,14 +976,18 @@ function ImageDetail({ image, settings, onBack, onDone }: ImageDetailProps) {
 
       <div className="grid items-start gap-4 md:grid-cols-2">
         <section className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
-          <a href={image.fileUrl} target="_blank" rel="noopener noreferrer" className="flex justify-center rounded-md bg-kumo-tint p-2">
-            <img
-              src={thumbnailUrl(image.fileUrl, image.mimeType, PREVIEW_WIDTH)}
-              onError={(event) => fallBackToOriginal(event, image.fileUrl)}
-              alt={`Preview of ${image.filename}`}
-              className="max-h-64 max-w-full rounded object-contain"
-            />
-          </a>
+          {image.copy ? (
+            <CopyComparison original={image} copy={image.copy} usedIn={usage?.entries.length ?? 0} />
+          ) : (
+            <a href={image.fileUrl} target="_blank" rel="noopener noreferrer" className="flex justify-center rounded-md bg-kumo-tint p-2">
+              <img
+                src={thumbnailUrl(image.fileUrl, image.mimeType, PREVIEW_WIDTH)}
+                onError={(event) => fallBackToOriginal(event, image.fileUrl)}
+                alt={`Preview of ${image.filename}`}
+                className="max-h-64 max-w-full rounded object-contain"
+              />
+            </a>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span className="text-kumo-subtle">
               {fileType(image.mimeType)} · {formatBytes(image.size)} · uploaded {formatDate(image.createdAt)}
@@ -861,7 +1003,14 @@ function ImageDetail({ image, settings, onBack, onDone }: ImageDetailProps) {
           <div>
             <h3 className="text-base font-semibold">Upscale</h3>
             <p className="text-sm text-kumo-subtle">
-              {UPSCALER_LABELS[settings.upscaler]}, saved as {format}.
+              {settings.upscaler === "cloudflare-images" ? (
+                <>
+                  Cloudflare Images AI upscaling (ESRGAN model), saved as {format}.{" "}
+                  <ExternalLink href={CLOUDFLARE_UPSCALE_DOCS}>Learn more</ExternalLink>
+                </>
+              ) : (
+                `${UPSCALER_LABELS[settings.upscaler]}, saved as ${format}.`
+              )}
             </p>
           </div>
 
@@ -904,7 +1053,7 @@ function ImageDetail({ image, settings, onBack, onDone }: ImageDetailProps) {
               <div className="grid gap-3">
                 <div className="grid gap-1">
                   <p className="font-medium">Not used in content</p>
-                  <p className="text-kumo-subtle">The file is replaced in place. The id, alt text and caption stay.</p>
+                  <p className="text-kumo-subtle">The file is replaced in place. The id, alt text and caption are unchanged.</p>
                 </div>
                 <div className="grid gap-1">
                   <Switch label="Keep original" checked={keepOriginal} onCheckedChange={setKeepOriginal} />
@@ -928,7 +1077,7 @@ function ImageDetail({ image, settings, onBack, onDone }: ImageDetailProps) {
               loading={pending && !confirmOpen}
               onClick={() => (replaces ? setConfirmOpen(true) : void run())}
             >
-              {pending && !confirmOpen ? "Upscaling…" : inUse ? "Save upscaled copy" : "Upscale"}
+              {pending && !confirmOpen ? "Upscaling…" : "Upscale"}
             </Button>
             <span className="text-sm text-kumo-subtle">
               {pending && !confirmOpen ? `${elapsed} s so far. Keep this tab open.` : "Usually 10–30 seconds"}
@@ -980,7 +1129,7 @@ function resultOutcome({ image, result, deleteRequested, expectedMode }: Complet
   if (result.mode === "new" && expectedMode === "replace")
     return "Saved as a new media item instead, because a final check found the image is used in content. The original was kept.";
   if (result.mode === "new")
-    return "Saved as a new media item. The original stays where it's used; insert the new image where you need it.";
+    return "Saved as a new media item. The original is still used where it was; insert the new image where you need it.";
   if (expectedMode === "new")
     return `A final check found the image isn't used anywhere, so the media item now uses the new file. The original was kept as "${archivedOriginalFilename(image.filename)}".`;
   if (result.originalDeleted) return "The media item now uses the new file. The original was deleted.";
@@ -990,12 +1139,13 @@ function resultOutcome({ image, result, deleteRequested, expectedMode }: Complet
 
 interface ResultViewProps {
   completed: CompletedUpscale;
+  backLabel: string;
   findingNext: boolean;
   onNext: () => void;
   onBack: () => void;
 }
 
-function ResultView({ completed, findingNext, onNext, onBack }: ResultViewProps) {
+function ResultView({ completed, backLabel, findingNext, onNext, onBack }: ResultViewProps) {
   const { image, result } = completed;
   const { original, upscaled } = result;
   const usedIn = result.mode === "new" ? result.usage.entries : [];
@@ -1005,7 +1155,7 @@ function ResultView({ completed, findingNext, onNext, onBack }: ResultViewProps)
         Next image to upscale
       </Button>
       <Button variant="ghost" onClick={onBack}>
-        Back to library
+        Back to {backLabel.toLowerCase()}
       </Button>
     </>
   );
@@ -1046,6 +1196,27 @@ function ResultView({ completed, findingNext, onNext, onBack }: ResultViewProps)
 // Settings tab
 // ---------------------------------------------------------------------------
 
+function HowItWorks() {
+  return (
+    <section className="grid gap-2 rounded-lg border border-kumo-line bg-kumo-tint p-4 text-sm">
+      <h2 className="text-base font-semibold">How it works</h2>
+      <ul className="grid list-disc gap-1 pl-4 text-kumo-subtle">
+        <li>
+          Cloudflare Images fetches each image from its public URL, so images behind Cloudflare Access can't be upscaled with it. Pruna
+          reads the file directly.
+        </li>
+        <li>Images with transparent areas are skipped: AI upscaling turns them black. Animated PNGs are skipped too.</li>
+        <li>
+          Cloudflare Images saves WebP up to {CLOUDFLARE_WEBP_MAX_SIDE} px per side, so wide images stop there. Pruna goes up to{" "}
+          {MAX_OUTPUT_SIDE} px.
+        </li>
+        <li>Images used in content get a new, upscaled copy that you swap in. Unused images are replaced in place.</li>
+        <li>{REVISIONS_NOTE}</li>
+      </ul>
+    </section>
+  );
+}
+
 function sameSettings(a: UpscaleSettings, b: UpscaleSettings): boolean {
   return (Object.keys(a) as Array<keyof UpscaleSettings>).every((key) => a[key] === b[key]);
 }
@@ -1085,112 +1256,125 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
   };
 
   return (
-    <div className="grid max-w-xl gap-4">
-      <section className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
-        <div>
-          <h2 className="text-base font-semibold">Resolution</h2>
-          <p className="text-sm text-kumo-subtle">
-            Images below the target are upscaled to it, at most 4× and 4000 px per side.
-            {usesPruna ? "" : " Output is WebP."}
-          </p>
-        </div>
-        <Select
-          label="Upscaler"
-          value={draft.upscaler}
-          onValueChange={(value) => update("upscaler", value === "pruna" ? "pruna" : "cloudflare-images")}
-          renderValue={(value) => UPSCALER_LABELS[value === "pruna" ? "pruna" : "cloudflare-images"]}
-          items={{
-            "cloudflare-images": UPSCALER_LABELS["cloudflare-images"],
-            pruna: {
-              label:
-                aiBinding === false ? (
-                  <span className="grid">
-                    {UPSCALER_LABELS.pruna}
-                    <span className="text-xs text-kumo-subtle">Needs the AI binding in the wrangler config</span>
-                  </span>
-                ) : (
-                  UPSCALER_LABELS.pruna
-                ),
-              disabled: aiBinding === false,
-            },
-          }}
-        />
-        <Radio.Group
-          legend="Target"
-          appearance="segmented"
-          orientation="horizontal"
-          value={String(draft.targetMegapixels)}
-          onValueChange={(value) => update("targetMegapixels", Number(value))}
-          description={`About ${exampleSize(draft.targetMegapixels)} at 16:9`}
-        >
-          {MEGAPIXEL_OPTIONS.map((mp) => (
-            <Radio.Item key={mp} value={String(mp)} label={`${mp} MP`} />
-          ))}
-        </Radio.Group>
-        {usesPruna && (
-          <>
+    <div className="grid gap-4">
+      <div className="grid items-start gap-4 md:grid-cols-2">
+        <div className="grid gap-4">
+          <section className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
+            <div>
+              <h2 className="text-base font-semibold">Resolution</h2>
+              <p className="text-sm text-kumo-subtle">
+                Images below the target are upscaled to it, at most {MAX_SCALE}× and{" "}
+                {usesPruna ? MAX_OUTPUT_SIDE : CLOUDFLARE_WEBP_MAX_SIDE} px per side.
+                {usesPruna ? "" : " Output is WebP."}
+              </p>
+            </div>
             <Select
-              label="Output format"
-              value={effectiveOutputFormat(draft)}
-              onValueChange={(value) => update("outputFormat", value === "png" ? "png" : "webp")}
-              items={{ webp: "WebP (quality 90)", png: "PNG (lossless)" }}
+              label="Upscaler"
+              value={draft.upscaler}
+              onValueChange={(value) => update("upscaler", value === "pruna" ? "pruna" : "cloudflare-images")}
+              renderValue={(value) => UPSCALER_LABELS[value === "pruna" ? "pruna" : "cloudflare-images"]}
+              items={{
+                "cloudflare-images": UPSCALER_LABELS["cloudflare-images"],
+                pruna: {
+                  label:
+                    aiBinding === false ? (
+                      <span className="grid">
+                        {UPSCALER_LABELS.pruna}
+                        <span className="text-xs text-kumo-subtle">Needs the AI binding in the wrangler config</span>
+                      </span>
+                    ) : (
+                      UPSCALER_LABELS.pruna
+                    ),
+                  disabled: aiBinding === false,
+                },
+              }}
             />
+            <Radio.Group
+              legend="Target"
+              appearance="segmented"
+              orientation="horizontal"
+              value={String(draft.targetMegapixels)}
+              onValueChange={(value) => update("targetMegapixels", Number(value))}
+              description={`About ${exampleSize(draft.targetMegapixels)} at 16:9`}
+            >
+              {MEGAPIXEL_OPTIONS.map((mp) => (
+                <Radio.Item key={mp} value={String(mp)} label={`${mp} MP`} />
+              ))}
+            </Radio.Group>
+            {usesPruna && (
+              <>
+                <Select
+                  label="Output format"
+                  value={effectiveOutputFormat(draft)}
+                  onValueChange={(value) => update("outputFormat", value === "png" ? "png" : "webp")}
+                  items={{ webp: "WebP (quality 90)", png: "PNG (lossless)" }}
+                />
+                <div className="grid gap-1">
+                  <Switch
+                    label="Enhance fine details"
+                    checked={draft.enhanceDetails}
+                    onCheckedChange={(checked) => update("enhanceDetails", checked)}
+                  />
+                  <p className="text-sm text-kumo-subtle">Sharper textures, but the model may invent detail in small text or diagrams.</p>
+                </div>
+                <Input
+                  label="AI Gateway"
+                  value={draft.aiGateway}
+                  onChange={(event) => update("aiGateway", event.target.value.trim())}
+                  error={gatewayValid ? undefined : "Letters, numbers, dashes and underscores, up to 64 characters."}
+                  description={`Pruna is billed through this gateway's AI Gateway credits, so it needs authentication on and Unified billing. "default" is created on first use.`}
+                />
+              </>
+            )}
+          </section>
+
+          <section className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
+            <div>
+              <h2 className="text-base font-semibold">Batch upscaling</h2>
+              <p className="text-sm text-kumo-subtle">For batches in the browser and on the server queue, and for automatic upscaling.</p>
+            </div>
+            <Radio.Group
+              legend="Images at a time"
+              appearance="segmented"
+              orientation="horizontal"
+              value={String(draft.imagesAtATime)}
+              onValueChange={(value) => update("imagesAtATime", Number(value))}
+            >
+              {Array.from({ length: MAX_IMAGES_AT_A_TIME }, (_, index) => (
+                <Radio.Item key={index} value={String(index + 1)} label={String(index + 1)} />
+              ))}
+            </Radio.Group>
+          </section>
+        </div>
+
+        <div className="grid gap-4">
+          <section className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
+            <div>
+              <h2 className="text-base font-semibold">Automatic upscaling</h2>
+              <p className="text-sm text-kumo-subtle">Runs on the server queue shortly after each upload.</p>
+            </div>
             <div className="grid gap-1">
               <Switch
-                label="Enhance fine details"
-                checked={draft.enhanceDetails}
-                onCheckedChange={(checked) => update("enhanceDetails", checked)}
+                label="Upscale new uploads"
+                checked={draft.autoUpscale}
+                onCheckedChange={(checked) => update("autoUpscale", checked)}
               />
-              <p className="text-sm text-kumo-subtle">Sharper textures, but the model may invent detail in small text or diagrams.</p>
+              <p className="text-sm text-kumo-subtle">Only images below the target.</p>
             </div>
-            <Input
-              label="AI Gateway"
-              value={draft.aiGateway}
-              onChange={(event) => update("aiGateway", event.target.value.trim())}
-              error={gatewayValid ? undefined : "Letters, numbers, dashes and underscores, up to 64 characters."}
-              description={`Pruna is billed through this gateway's AI Gateway credits, so it needs authentication on and Unified billing. "default" is created on first use.`}
-            />
-          </>
-        )}
-      </section>
+            <div className="grid gap-1 pl-7">
+              <Switch
+                label="Delete originals after 24 hours"
+                checked={draft.autoUpscale && draft.autoDeleteOriginal}
+                disabled={!draft.autoUpscale}
+                onCheckedChange={(checked) => update("autoDeleteOriginal", checked)}
+              />
+              <p className="text-sm text-kumo-subtle">Skipped if the original is used in content by then. {REVISIONS_NOTE}</p>
+            </div>
+          </section>
 
-      <section className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
-        <div>
-          <h2 className="text-base font-semibold">Automatic upscaling</h2>
-          <p className="text-sm text-kumo-subtle">Runs on the server queue shortly after each upload.</p>
+          <HowItWorks />
         </div>
-        <div className="grid gap-1">
-          <Switch label="Upscale new uploads" checked={draft.autoUpscale} onCheckedChange={(checked) => update("autoUpscale", checked)} />
-          <p className="text-sm text-kumo-subtle">Only images below the target.</p>
-        </div>
-        <div className="grid gap-1 pl-7">
-          <Switch
-            label="Delete originals after 24 hours"
-            checked={draft.autoUpscale && draft.autoDeleteOriginal}
-            disabled={!draft.autoUpscale}
-            onCheckedChange={(checked) => update("autoDeleteOriginal", checked)}
-          />
-          <p className="text-sm text-kumo-subtle">Skipped if the original is used in content by then. {REVISIONS_NOTE}</p>
-        </div>
-      </section>
-
-      <section className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
-        <div>
-          <h2 className="text-base font-semibold">Batch upscaling</h2>
-          <p className="text-sm text-kumo-subtle">For batches in the browser and on the server queue, and for automatic upscaling.</p>
-        </div>
-        <Radio.Group
-          legend="Images at a time"
-          appearance="segmented"
-          orientation="horizontal"
-          value={String(draft.imagesAtATime)}
-          onValueChange={(value) => update("imagesAtATime", Number(value))}
-        >
-          {Array.from({ length: MAX_IMAGES_AT_A_TIME }, (_, index) => (
-            <Radio.Item key={index} value={String(index + 1)} label={String(index + 1)} />
-          ))}
-        </Radio.Group>
-      </section>
+      </div>
 
       {(dirty || saving) && (
         <div className="sticky bottom-4 grid gap-2 rounded-lg border border-kumo-line bg-kumo-base px-4 py-2 shadow-lg">
@@ -1224,226 +1408,321 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
 }
 
 // ---------------------------------------------------------------------------
-// Page
+// Pages
 // ---------------------------------------------------------------------------
 
-const TABS = ["library", "cleanup", "jobs", "settings"] as const;
-type Tab = (typeof TABS)[number];
+/** Sidebar entries, listed in index.ts too. Old `?tab=` links still land on the right page. */
+const PAGE_PATHS = { library: "/library", cleanup: "/cleanup", jobs: "/jobs", settings: "/settings" } as const;
+type PageName = keyof typeof PAGE_PATHS;
+const PAGE_TITLES: Record<PageName, string> = { library: "Media library", cleanup: "Cleanup", jobs: "Batch jobs", settings: "Settings" };
 
-function isLibraryView(tab: Tab): tab is LibraryView {
-  return tab in VIEW_FILTERS;
+function pageUrl(page: PageName): string {
+  return pluginPageUrl(window.location.pathname, PAGE_PATHS[page]);
 }
 
-function defaultQuery(view: LibraryView): LibraryQuery {
-  return { page: 1, search: "", filter: VIEW_FILTERS[view][0], sort: "newest" };
-}
-
-/** The tab and library query live in the URL so a reload or a shared link opens the same view. */
-function readUrlState(): { tab: Tab; query: LibraryQuery } {
-  const params = new URLSearchParams(window.location.search);
-  const tab = TABS.find((name) => name === params.get("tab")) ?? "library";
-  const view = isLibraryView(tab) ? tab : "library";
+/** The library query and the open image live in the URL, so reloads, shared links and Back work. */
+export function readUrlState(view: LibraryView, search: string): { query: LibraryQuery; imageId: string | null } {
+  const params = new URLSearchParams(search);
   const page = Number(params.get("page"));
   return {
-    tab,
+    imageId: params.get("image"),
     query: {
       page: Number.isInteger(page) && page > 0 ? page : 1,
       search: params.get("q") ?? "",
+      collection: params.get("type") ?? "",
       filter: viewFilter(view, params.get("filter")),
       sort: LIBRARY_SORTS.find((sort) => sort === params.get("sort")) ?? "newest",
     },
   };
 }
 
-// replaceState keeps the admin router's history entry and state, and Back still leaves the page.
-function writeUrlState(tab: Tab, query: LibraryQuery) {
+/** The query string for a library view, leaving out defaults; "" when everything is default. */
+export function urlSearch(view: LibraryView, query: LibraryQuery, imageId: string | null): string {
   const params = new URLSearchParams();
-  if (tab !== "library") params.set("tab", tab);
-  if (isLibraryView(tab)) {
-    const defaults = defaultQuery(tab);
-    if (query.filter !== defaults.filter) params.set("filter", query.filter);
-    if (query.search) params.set("q", query.search);
-    if (query.sort !== defaults.sort) params.set("sort", query.sort);
-    if (query.page > 1) params.set("page", String(query.page));
-  }
-  const search = params.size > 0 ? `?${params}` : "";
-  if (search === window.location.search) return;
-  window.history.replaceState(window.history.state, "", `${window.location.pathname}${search}${window.location.hash}`);
+  if (query.filter !== VIEW_FILTERS[view][0]) params.set("filter", query.filter);
+  if (query.search) params.set("q", query.search);
+  if (query.collection) params.set("type", query.collection);
+  if (query.sort !== "newest") params.set("sort", query.sort);
+  if (query.page > 1) params.set("page", String(query.page));
+  if (imageId) params.set("image", imageId);
+  return params.size > 0 ? `?${params}` : "";
 }
 
-function TabLabel({ label, count, suffix = "" }: { label: string; count: number | undefined; suffix?: string }) {
-  if (!count) return label;
+function urlFor(view: LibraryView, query: LibraryQuery, imageId: string | null): string {
+  return `${window.location.pathname}${urlSearch(view, query, imageId)}${window.location.hash}`;
+}
+
+// The router can deliver popstate or run effects just before it swaps pages; leave other pages' URLs alone.
+function onPage(view: LibraryView): boolean {
+  return window.location.pathname.replace(/\/+$/, "").endsWith(PAGE_PATHS[view]);
+}
+
+// Marks history entries this page pushed, so its own Back button can pop them instead of adding another.
+const IMAGE_ENTRY = "imageUpscaleImage";
+
+/** Opening an image pushes a history entry; the browser's Back returns to the list through popstate. */
+function useImageUrl(view: LibraryView) {
+  const [initial] = useState(() => readUrlState(view, window.location.search));
+  const [query, setQuery] = useState(initial.query);
+  const [imageId, setImageId] = useState(initial.imageId);
+  useEffect(() => {
+    const sync = () => {
+      if (!onPage(view)) return;
+      const state = readUrlState(view, window.location.search);
+      setQuery(state.query);
+      setImageId(state.imageId);
+    };
+    window.addEventListener("popstate", sync);
+    return () => window.removeEventListener("popstate", sync);
+  }, [view]);
+  // replaceState keeps the admin router's history entry and state.
+  useEffect(() => {
+    if (!onPage(view)) return;
+    const url = urlFor(view, query, imageId);
+    if (url !== `${window.location.pathname}${window.location.search}${window.location.hash}`)
+      window.history.replaceState(window.history.state, "", url);
+  }, [view, query, imageId]);
+  /** `replace` swaps the open image in the same history entry, so Back still returns to the list. */
+  const open = useCallback(
+    (id: string, { replace = false } = {}) => {
+      const state = { ...window.history.state, [IMAGE_ENTRY]: replace ? window.history.state?.[IMAGE_ENTRY] : true };
+      if (replace) window.history.replaceState(state, "", urlFor(view, query, id));
+      else window.history.pushState(state, "", urlFor(view, query, id));
+      setImageId(id);
+    },
+    [view, query],
+  );
+  const close = useCallback(() => {
+    if (window.history.state?.[IMAGE_ENTRY]) window.history.back();
+    else setImageId(null);
+  }, []);
+  return { query, setQuery, imageId, open, close, href: (id: string) => urlFor(view, query, id) };
+}
+
+function useSettings() {
+  const [settings, setSettings] = useState<UpscaleSettings | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    callRoute<UpscaleSettings>("settings")
+      .then(setSettings)
+      .catch((err) => setError(errorMessage(err)));
+  }, []);
+  return { settings, setSettings, error };
+}
+
+function PageLoader() {
   return (
-    <span className="flex items-center gap-1.5">
-      {label}
-      <Badge variant={suffix ? "info" : "outline"}>
-        {count.toLocaleString()}
-        {suffix}
-      </Badge>
-    </span>
+    <div className="flex justify-center py-16">
+      <Loader aria-label="Loading" />
+    </div>
   );
 }
 
-function ImageUpscalePage() {
+interface PageShellProps {
+  page: PageName;
+  children: (settings: UpscaleSettings, setSettings: (settings: UpscaleSettings) => void) => ReactNode;
+}
+
+/** Each sidebar page: the settings and site info every page needs, toasts, and the header. */
+function PageShell({ page, children }: PageShellProps) {
+  const { settings, setSettings, error } = useSettings();
+  const site = useSiteInfo();
+  if (error) return <Banner variant="error" title="Couldn't load the image upscale plugin" description={error} />;
+  if (!settings || !site) return <PageLoader />;
+  return (
+    // Plugin pages bundle their own copy of Kumo, which can't see the admin's toast provider.
+    <Toasty>
+      <SiteProvider value={site}>
+        <div className="grid gap-6">
+          <header className="flex flex-wrap items-center justify-between gap-3 border-b border-kumo-line pb-4">
+            <h1 className="text-2xl font-semibold">{PAGE_TITLES[page]}</h1>
+            <Badge variant="secondary">
+              {UPSCALER_LABELS[settings.upscaler]} · target {settings.targetMegapixels} MP
+            </Badge>
+          </header>
+          {children(settings, setSettings)}
+        </div>
+      </SiteProvider>
+    </Toasty>
+  );
+}
+
+/** The image `imageId` names: the one clicked if it's that one, otherwise loaded by id. */
+function useOpenImage(imageId: string | null, clicked: LibraryImage | null) {
+  const [loaded, setLoaded] = useState<LibraryImage | { error: string } | null>(null);
+  const known = clicked && clicked.id === imageId ? clicked : null;
+  useEffect(() => {
+    setLoaded(null);
+    if (!imageId || known) return;
+    let cancelled = false;
+    callRoute<LibraryImage>("image", { mediaId: imageId })
+      .then((image) => !cancelled && setLoaded(image))
+      .catch((err) => !cancelled && setLoaded({ error: errorMessage(err) }));
+    return () => {
+      cancelled = true;
+    };
+  }, [imageId, known]);
+  return known ?? loaded;
+}
+
+function LibraryPageContent({ view, settings }: { view: LibraryView; settings: UpscaleSettings }) {
   const toasts = useKumoToastManager();
-  const [initialUrlState] = useState(readUrlState);
-  const [tab, setTab] = useState<Tab>(initialUrlState.tab);
-  const [settings, setSettings] = useState<UpscaleSettings | null>(null);
-  const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<LibraryImage | null>(null);
+  const url = useImageUrl(view);
+  const [clicked, setClicked] = useState<LibraryImage | null>(null);
+  const image = useOpenImage(url.imageId, clicked);
   const [completed, setCompleted] = useState<CompletedUpscale | null>(null);
   const [findingNext, setFindingNext] = useState(false);
-  const [libraryQuery, setLibraryQuery] = useState<LibraryQuery>(initialUrlState.query);
   const [selection, setSelection] = useState<Map<string, string>>(new Map());
   const pairsSeen = useRef(new Map<string, ReplacePair>()).current;
   const [allMatching, setAllMatching] = useState(false);
-  const { queueEnabled, running: runningJobs, setRunning: setRunningJobs } = useJobsOverview(tab);
+  const { queueEnabled } = useJobsOverview(view);
   const [cleanupSummary, setCleanupSummary] = useState<CleanupSummary | null>(null);
   const [cleanupVersion, setCleanupVersion] = useState(0);
   const onCleanupChanged = useCallback(() => setCleanupVersion((version) => version + 1), []);
   useEffect(() => {
+    if (view !== "cleanup") return;
     let cancelled = false;
     callRoute<CleanupSummary>("cleanup/summary")
       .then((summary) => !cancelled && setCleanupSummary(summary))
-      // The counts are a hint; the tabs work without them.
+      // The counts are a hint; the steps work without them.
       .catch(() => !cancelled && setCleanupSummary((current) => current ?? { counts: null, olderCopiesChecked: null }));
     return () => {
       cancelled = true;
     };
-  }, [cleanupVersion]);
+  }, [view, cleanupVersion]);
   // "All matching" belongs to one search and filter.
-  useEffect(() => setAllMatching(false), [libraryQuery.search, libraryQuery.filter]);
-  const action = selectionAction(libraryQuery.filter);
+  useEffect(() => setAllMatching(false), [url.query.search, url.query.filter, url.query.collection]);
+  const action = selectionAction(url.query.filter);
   useEffect(() => setSelection(new Map()), [action]);
-  useEffect(() => writeUrlState(tab, libraryQuery), [tab, libraryQuery]);
+  // A result belongs to the image it was made from; Back or another image leaves it.
+  useEffect(() => {
+    if (completed && completed.image.id !== url.imageId) setCompleted(null);
+  }, [completed, url.imageId]);
   // Originals kept in "new copy" mode stay below target, so "Next image" has to skip them.
   const upscaledIds = useRef(new Set<string>());
 
-  useEffect(() => {
-    callRoute<UpscaleSettings>("settings")
-      .then(setSettings)
-      .catch((err) => setSettingsError(errorMessage(err)));
-  }, []);
+  const openImage = useCallback(
+    (next: LibraryImage, options?: { replace?: boolean }) => {
+      setClicked(next);
+      url.open(next.id, options);
+    },
+    [url],
+  );
 
   const handleDone = useCallback((done: CompletedUpscale) => {
     upscaledIds.current.add(done.image.id).add(done.result.mediaId);
     setCleanupVersion((version) => version + 1);
-    setSelected(null);
     setCompleted(done);
-  }, []);
-
-  const backToLibrary = useCallback(() => {
-    setSelected(null);
-    setCompleted(null);
   }, []);
 
   const openNextCandidate = useCallback(async () => {
     setFindingNext(true);
     try {
       // shortcut: only scans the first page of candidates; page through if editors keep 25+ in-use originals.
-      const firstPage = await callRoute<LibraryResponse>("library", { ...libraryQuery, search: "", filter: "candidates", page: 1 });
-      const next = firstPage.items.find((image) => !upscaledIds.current.has(image.id));
-      setCompleted(null);
-      if (next) setSelected(next);
+      const firstPage = await callRoute<LibraryResponse>("library", {
+        ...libraryFilter(url.query),
+        search: "",
+        filter: "candidates",
+        page: 1,
+      });
+      const next = firstPage.items.find((candidate) => !upscaledIds.current.has(candidate.id));
+      if (next) openImage(next, { replace: true });
       else toasts.add({ title: "No more images to upscale", variant: "success" });
     } catch (err) {
       toasts.add({ title: "Couldn't find the next image", description: errorMessage(err), variant: "error" });
     } finally {
       setFindingNext(false);
     }
-  }, [libraryQuery, toasts]);
+  }, [url.query, openImage, toasts]);
 
-  if (settingsError) return <Banner variant="error" title="Couldn't load the image upscale plugin" description={settingsError} />;
-  if (!settings) {
+  const backLabel = PAGE_TITLES[view];
+  if (completed) {
     return (
-      <div className="flex justify-center py-16">
-        {/* i18n-ignore: plugin admin is English-only and has no access to the site catalog */}
-        <Loader aria-label="Loading" />
-      </div>
+      <ResultView completed={completed} backLabel={backLabel} findingNext={findingNext} onNext={openNextCandidate} onBack={url.close} />
     );
   }
-
-  return (
-    <div className="grid gap-6">
-      <header className="grid gap-4 border-b border-kumo-line pb-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h1 className="text-2xl font-semibold">Image upscale</h1>
-            <p className="text-sm text-kumo-subtle">Make small images sharper so they look good on high-resolution screens.</p>
-          </div>
-          <Badge variant="secondary">
-            {UPSCALER_LABELS[settings.upscaler]} · target {settings.targetMegapixels} MP
-          </Badge>
-        </div>
-        <Tabs
-          className="w-fit"
-          value={tab}
-          onValueChange={(value) => {
-            const next = TABS.find((name) => name === value) ?? "library";
-            setTab(next);
-            if (next === "cleanup") onCleanupChanged();
-            const filters: readonly string[] = isLibraryView(next) ? VIEW_FILTERS[next] : [];
-            // Coming back from Settings or Jobs keeps the search; only Library ↔ Cleanup starts over.
-            if (isLibraryView(next) && !filters.includes(libraryQuery.filter))
-              setLibraryQuery({ ...defaultQuery(next), sort: libraryQuery.sort });
-            backToLibrary();
-          }}
-          tabs={[
-            { value: "library", label: "Media library" },
-            { value: "cleanup", label: <TabLabel label="Cleanup" count={cleanupSummary?.counts?.["used-with-copy"]} /> },
-            ...(queueEnabled || tab === "jobs"
-              ? [{ value: "jobs", label: <TabLabel label="Batch jobs" count={runningJobs} suffix=" running" /> }]
-              : []),
-            { value: "settings", label: "Settings" },
-          ]}
-        />
-      </header>
-
-      {tab === "settings" ? (
-        <SettingsTab settings={settings} onSaved={setSettings} />
-      ) : tab === "jobs" ? (
-        <BatchJobsTab onRunningChange={setRunningJobs} />
-      ) : completed ? (
-        <ResultView completed={completed} findingNext={findingNext} onNext={openNextCandidate} onBack={backToLibrary} />
-      ) : selected ? (
-        <ImageDetail key={selected.id} image={selected} settings={settings} onBack={backToLibrary} onDone={handleDone} />
-      ) : (
+  if (url.imageId) {
+    if (!image) return <PageLoader />;
+    if ("error" in image) {
+      return (
         <div className="grid gap-4">
-          {tab === "library" && <ImagesReachableBanner />}
-          <LibraryTab
-            key={tab}
-            view={isLibraryView(tab) ? tab : "library"}
-            settings={settings}
-            query={libraryQuery}
-            onQueryChange={setLibraryQuery}
-            onSelect={setSelected}
-            selection={selection}
-            onSelectionChange={setSelection}
-            pairsSeen={pairsSeen}
-            allMatching={allMatching}
-            onAllMatchingChange={setAllMatching}
-            queueEnabled={queueEnabled}
-            onQueued={() => setTab("jobs")}
-            cleanupSummary={cleanupSummary}
-            onCleanupChanged={onCleanupChanged}
-          />
+          <Button variant="ghost" size="sm" icon={ArrowLeftIcon} className="w-fit" onClick={url.close}>
+            {backLabel}
+          </Button>
+          <Banner variant="error" title="Couldn't open this image" description={image.error} />
         </div>
-      )}
+      );
+    }
+    return <ImageDetail key={image.id} image={image} settings={settings} backLabel={backLabel} onBack={url.close} onDone={handleDone} />;
+  }
+  return (
+    <div className="grid gap-4">
+      {view === "library" && <ImagesReachableBanner />}
+      <LibraryTab
+        view={view}
+        settings={settings}
+        query={url.query}
+        onQueryChange={url.setQuery}
+        onSelect={openImage}
+        imageHref={(row) => url.href(row.id)}
+        selection={selection}
+        onSelectionChange={setSelection}
+        pairsSeen={pairsSeen}
+        allMatching={allMatching}
+        onAllMatchingChange={setAllMatching}
+        queueEnabled={queueEnabled}
+        onQueued={() => window.location.assign(pageUrl("jobs"))}
+        cleanupSummary={cleanupSummary}
+        onCleanupChanged={onCleanupChanged}
+      />
     </div>
   );
 }
 
-// Plugin pages bundle their own copy of Kumo, which can't see the admin's toast provider.
-function ImageUpscalePageWithToasts() {
+/** The plugin's root URL, which before 0.2 held every page and took `?tab=`: sends links to the matching page. */
+function RootRedirect() {
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
+    params.delete("tab");
+    const page = tab === "cleanup" || tab === "jobs" || tab === "settings" ? tab : "library";
+    window.location.replace(`${pageUrl(page)}${params.size > 0 ? `?${params}` : ""}${window.location.hash}`);
+  }, []);
+  return <PageLoader />;
+}
+
+function LibraryPage() {
+  return <PageShell page="library">{(settings) => <LibraryPageContent view="library" settings={settings} />}</PageShell>;
+}
+
+function CleanupPage() {
+  return <PageShell page="cleanup">{(settings) => <LibraryPageContent view="cleanup" settings={settings} />}</PageShell>;
+}
+
+function JobsPage() {
+  return <PageShell page="jobs">{() => <BatchJobsTab />}</PageShell>;
+}
+
+function SettingsPage() {
+  return <PageShell page="settings">{(settings, setSettings) => <SettingsTab settings={settings} onSaved={setSettings} />}</PageShell>;
+}
+
+function BatchRun() {
+  const site = useSiteInfo();
+  if (!site) return <PageLoader />;
   return (
-    <Toasty>
-      <ImageUpscalePage />
-    </Toasty>
+    <SiteProvider value={site}>
+      <BatchRunPage />
+    </SiteProvider>
   );
 }
 
-// Not in the sidebar: the library opens it in a new tab for a browser batch run.
 export const pages = {
-  "/": ImageUpscalePageWithToasts,
-  "/batch-run": BatchRunPage,
+  "/": RootRedirect,
+  "/library": LibraryPage,
+  "/cleanup": CleanupPage,
+  "/jobs": JobsPage,
+  "/settings": SettingsPage,
+  // Not in the sidebar: the library opens it in a new tab for a browser batch run.
+  "/batch-run": BatchRun,
 };

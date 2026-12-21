@@ -1,4 +1,4 @@
-import { CacheNamespace, getRequestContext, invalidateObjectCache, type PluginContext } from "emdash";
+import { CacheNamespace, getI18nConfig, getRequestContext, invalidateObjectCache, type PluginContext } from "emdash";
 import { sql, type Kysely, type RawBuilder } from "kysely";
 import { upscaleWithCloudflareImages } from "./cloudflare-images";
 import { COPIES_COLLECTION, findCopies, forgetMedia, recordCopy } from "./copies";
@@ -10,7 +10,7 @@ import {
   effectiveOutputFormat,
   isExpectedOutput,
   MAX_INPUT_BYTES,
-  MAX_OUTPUT_SIDE,
+  maxOutputSide,
   MAX_ASPECT_DRIFT,
   MAX_SCALE,
   MIN_OUTPUT_AREA_RATIO,
@@ -20,6 +20,7 @@ import {
   planUpscale,
   SKIP_REASON_LABELS,
   UpscaleError,
+  type Upscaler,
   type UpscaleMode,
   type UpscaleSettings,
 } from "./plan";
@@ -128,13 +129,20 @@ export type LibrarySort = "newest" | "oldest" | "smallest";
 export interface LibraryQuery {
   page: number;
   perPage: number;
+  /** Matches the filename, or the slug of content that uses the image. */
   search?: string;
-  /** Only images planUpscale would upscale at this target. */
-  candidatesForMegapixels?: number;
+  /** Only images used in this collection, per EmDash's media usage index. */
+  collection?: string;
+  /** Only these media items. */
+  ids?: readonly string[];
+  /** Only images planUpscale would upscale at this target with this upscaler. */
+  candidatesFor?: { targetMegapixels: number; upscaler: Upscaler };
   /** Only images nothing uses, or only images something uses, per EmDash's media usage index and the other tables the plugin scans. */
   usage?: "unused" | "used";
   /** Only images with an upscaled copy. */
   withCopyOnly?: boolean;
+  /** findLinkedFileKeys(), when the caller already has it; usage filters look it up otherwise. */
+  linkedFileKeys?: readonly string[];
   sort?: LibrarySort;
 }
 
@@ -148,13 +156,13 @@ const LIBRARY_ORDER: Record<LibrarySort, RawBuilder<unknown>> = {
  * The same checks as planUpscale, in SQL, so page counts only include images that can be upscaled.
  * NULLIF guards the divisions because Postgres may evaluate them before the width/height checks.
  */
-function upscaleCandidateFilter(targetMegapixels: number): RawBuilder<unknown> {
+// Mirrors planUpscale's target rounding.
+function upscaleCandidateFilter({ targetMegapixels, upscaler }: { targetMegapixels: number; upscaler: Upscaler }): RawBuilder<unknown> {
   const pixels = sql`(width::float8 * height)`;
-  const reachableMegapixels = sql`floor(least(
-    ${targetMegapixels}::float8,
-    ${pixels} * ${MAX_SCALE ** 2} / 1000000,
-    ${pixels} * power(${MAX_OUTPUT_SIDE}::float8 / NULLIF(greatest(width, height), 0), 2) / 1000000
-  ))`;
+  const wholeMegapixels = sql`floor(least(${targetMegapixels}::float8, ${pixels} * ${MAX_SCALE ** 2} / 1000000))`;
+  const bySide = sql`(${pixels} * power(${maxOutputSide(upscaler)}::float8 / NULLIF(greatest(width, height), 0), 2) / 1000000)`;
+  const reachableMegapixels =
+    upscaler === "cloudflare-images" ? sql`least(${wholeMegapixels}, ${bySide})` : sql`floor(least(${wholeMegapixels}, ${bySide}))`;
   return sql`AND mime_type IN ('image/png', 'image/jpeg', 'image/webp') AND width > 0 AND height > 0
     AND (size IS NULL OR size <= ${MAX_INPUT_BYTES})
     AND ${pixels} < ${targetMegapixels * 1_000_000}
@@ -192,7 +200,14 @@ const ULID_PATTERN = "[0-9A-HJKMNP-TV-Z]{26}";
  * included, like the full scan). The other tables aren't indexed, so their ULIDs are collected once.
  * Uncorrelated NOT IN lists let Postgres hash each list once instead of checking per image.
  */
-function unusedCondition(): RawBuilder<unknown> {
+/** Media ids current content uses, per EmDash's usage index, from the sources matching `where`. */
+function indexedUses(where: RawBuilder<unknown>): RawBuilder<unknown> {
+  return sql`SELECT u.media_id FROM _emdash_media_usage u
+      JOIN _emdash_media_usage_sources s ON s.source_key = u.source_key AND s.current_generation = u.generation
+      WHERE u.media_id IS NOT NULL AND ${where}`;
+}
+
+function unusedCondition(linkedFileKeys: readonly string[]): RawBuilder<unknown> {
   const otherDocuments = sql.join(
     OTHER_REFERENCE_TABLES.map(([table, , where]) => sql`SELECT row_to_json(t)::text AS doc FROM ${otherTableRows(table, where)}`),
     sql` UNION ALL `,
@@ -205,7 +220,78 @@ function unusedCondition(): RawBuilder<unknown> {
       WHERE u.media_id IS NOT NULL
     )
     AND media.id NOT IN (${otherTokens})
-    AND left(media.storage_key, 26) NOT IN (${otherTokens})`;
+    AND left(media.storage_key, 26) NOT IN (${otherTokens})
+    AND left(media.storage_key, 26) <> ALL(${[...linkedFileKeys]}::text[])`;
+}
+
+/**
+ * Storage keys of media files that content links to by URL, such as an image whose click-through link opens
+ * another file. EmDash's usage index only tracks the images content shows. One scan of every content table.
+ */
+export async function findLinkedFileKeys(): Promise<string[]> {
+  const db = getDb();
+  const slugs = await contentCollectionSlugs(db);
+  if (slugs.length === 0) return [];
+  // Drafts too: an image linked only from an unpublished draft is still in use.
+  const documents = sql.join(
+    slugs.map(
+      (slug) => sql`SELECT row_to_json(t)::text AS doc FROM ${sql.table(`ec_${slug}`)} t
+        UNION ALL SELECT r.data FROM ${sql.table(`ec_${slug}`)} t JOIN revisions r ON r.id = t.draft_revision_id`,
+    ),
+    sql` UNION ALL `,
+  );
+  const { rows } = await sql<{ key: string }>`
+    SELECT DISTINCT token[1] AS key FROM (${documents}) d, regexp_matches(d.doc, ${`/api/media/file/(${ULID_PATTERN})`}, 'g') AS token
+  `.execute(db);
+  return rows.map((row) => row.key);
+}
+
+export interface SiteInfo {
+  /** The site's default locale; translations are grouped under the entry in it. */
+  defaultLocale: string | null;
+  collections: Array<{ slug: string; label: string; labelSingular: string | null }>;
+}
+
+export async function readSiteInfo(): Promise<SiteInfo> {
+  const { rows } = await sql<{ slug: string; label: string | null; label_singular: string | null }>`
+    SELECT slug, label, label_singular FROM _emdash_collections ORDER BY slug`.execute(getDb());
+  return {
+    defaultLocale: getI18nConfig()?.defaultLocale ?? null,
+    collections: rows
+      .filter((row) => COLLECTION_SLUG_PATTERN.test(row.slug))
+      .map((row) => ({ slug: row.slug, label: row.label ?? row.slug, labelSingular: row.label_singular })),
+  };
+}
+
+export interface EntryInfo {
+  collection: string;
+  id: string;
+  locale: string | null;
+  /** Shared by the translations of one entry. */
+  translationGroup: string | null;
+  slug: string | null;
+}
+
+/** Locale, translation group and slug of content entries, for grouping translations in the admin. */
+export async function findEntryInfo(entries: ReadonlyArray<{ collection: string; id: string }>): Promise<EntryInfo[]> {
+  const db = getDb();
+  const known = new Set(await contentCollectionSlugs(db));
+  const byCollection = new Map<string, string[]>();
+  for (const { collection, id } of entries)
+    if (known.has(collection)) byCollection.set(collection, [...(byCollection.get(collection) ?? []), id]);
+  const found: EntryInfo[] = [];
+  for (const [collection, ids] of byCollection) {
+    const { rows } = await sql<{ id: string; locale: string | null; translation_group: string | null; slug: string | null }>`
+      SELECT id, locale, translation_group, slug FROM ${sql.table(`ec_${collection}`)} WHERE id = ANY(${ids}::text[])`.execute(db);
+    for (const row of rows)
+      found.push({ collection, id: row.id, locale: row.locale, translationGroup: row.translation_group, slug: row.slug });
+  }
+  return found;
+}
+
+async function contentCollectionSlugs(db: Kysely<unknown>): Promise<string[]> {
+  const { rows } = await sql<{ slug: string }>`SELECT slug FROM _emdash_collections`.execute(db);
+  return rows.map(({ slug }) => slug).filter((slug) => COLLECTION_SLUG_PATTERN.test(slug));
 }
 
 /**
@@ -213,27 +299,40 @@ function unusedCondition(): RawBuilder<unknown> {
  * and the filters read the media table directly.
  */
 /** The FROM and WHERE shared by the library page and its counts. */
-function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">) {
-  const candidates = options.candidatesForMegapixels ? upscaleCandidateFilter(options.candidatesForMegapixels) : sql``;
-  const search = options.search ? sql`AND filename ILIKE ${likePattern(options.search)} ESCAPE '\\'` : sql``;
+function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">, linkedFileKeys: readonly string[]) {
+  const candidates = options.candidatesFor ? upscaleCandidateFilter(options.candidatesFor) : sql``;
+  const search = options.search
+    ? sql`AND (filename ILIKE ${likePattern(options.search)} ESCAPE '\\'
+        OR media.id IN (${indexedUses(sql`s.content_slug ILIKE ${likePattern(options.search)} ESCAPE '\\'`)}))`
+    : sql``;
+  const collection = options.collection ? sql`AND media.id IN (${indexedUses(sql`s.collection_slug = ${options.collection}`)})` : sql``;
+  const ids = options.ids ? sql`AND media.id = ANY(${[...options.ids]}::text[])` : sql``;
   const usage =
-    options.usage === "unused" ? sql`AND (${unusedCondition()})` : options.usage === "used" ? sql`AND NOT (${unusedCondition()})` : sql``;
+    options.usage === "unused"
+      ? sql`AND (${unusedCondition(linkedFileKeys)})`
+      : options.usage === "used"
+        ? sql`AND NOT (${unusedCondition(linkedFileKeys)})`
+        : sql``;
   const withCopy = options.withCopyOnly ? sql`AND copy.copy_id IS NOT NULL` : sql``;
   return {
     from: sql`FROM media ${LARGEST_COPY_JOIN}`,
-    where: sql`WHERE status = 'ready' AND mime_type LIKE 'image/%' ${candidates} ${search} ${usage} ${withCopy}`,
+    where: sql`WHERE status = 'ready' AND mime_type LIKE 'image/%' ${candidates} ${search} ${collection} ${ids} ${usage} ${withCopy}`,
   };
 }
 
+async function linkedFileKeysFor(options: Pick<LibraryQuery, "usage" | "linkedFileKeys">): Promise<readonly string[]> {
+  return options.usage ? (options.linkedFileKeys ?? (await findLinkedFileKeys())) : [];
+}
+
 export async function countLibraryImages(options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<number> {
-  const { from, where } = libraryScope(options);
+  const { from, where } = libraryScope(options, await linkedFileKeysFor(options));
   const { rows } = await sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(getDb());
   return Number(rows[0]?.total ?? 0);
 }
 
 export async function listLibraryImages(options: LibraryQuery): Promise<LibraryPage> {
   const db = getDb();
-  const { from, where } = libraryScope(options);
+  const { from, where } = libraryScope(options, await linkedFileKeysFor(options));
 
   const [{ rows }, { rows: countRows }] = await Promise.all([
     sql<{
@@ -366,16 +465,19 @@ export async function findMediaUsage(
   const matches = (column: RawBuilder<unknown>) =>
     sql`(${column} LIKE ${idPattern} ESCAPE '\\' OR ${column} LIKE ${keyPattern} ESCAPE '\\')`;
 
+  // Without content, still look for links to the file, which EmDash's usage index doesn't track.
+  const linkPattern = likePattern(`/api/media/file/${storageKey.slice(0, 26)}`);
+  const contentMatches =
+    options.includeContent === false ? (column: RawBuilder<unknown>) => sql`${column} LIKE ${linkPattern} ESCAPE '\\'` : matches;
+
   const scanContent = async (): Promise<MediaUsage["entries"]> => {
-    if (options.includeContent === false) return [];
-    const { rows: collections } = await sql<{ slug: string }>`SELECT slug FROM _emdash_collections`.execute(db);
-    const slugs = collections.map(({ slug }) => slug).filter((slug) => COLLECTION_SLUG_PATTERN.test(slug));
+    const slugs = await contentCollectionSlugs(db);
     const perCollection: MediaUsage["entries"][] = [];
     await runWithConcurrency([...slugs.entries()], SCANS_AT_A_TIME, async ([index, slug]) => {
       const { rows } = await sql<{ id: string; title: string | null }>`
             SELECT t.id, row_to_json(t)->>'title' AS title FROM ${sql.table(`ec_${slug}`)} t
-            WHERE ${matches(sql`row_to_json(t)::text`)}
-              OR EXISTS (SELECT 1 FROM revisions r WHERE r.id = t.draft_revision_id AND ${matches(sql`r.data`)})
+            WHERE ${contentMatches(sql`row_to_json(t)::text`)}
+              OR EXISTS (SELECT 1 FROM revisions r WHERE r.id = t.draft_revision_id AND ${contentMatches(sql`r.data`)})
             LIMIT ${options.entriesPerCollection ?? 20}`.execute(db);
       perCollection[index] = rows.map((row) => ({ collection: slug, id: row.id, title: row.title }));
     });
@@ -596,7 +698,7 @@ export async function upscaleMedia(ctx: PluginContext, mediaId: string, options:
   const item = await media.get(mediaId);
   if (!item) throw new UpscaleError(`Media item not found: ${mediaId}`);
 
-  const plan = planUpscale(item, options.settings.targetMegapixels);
+  const plan = planUpscale(item, options.settings.targetMegapixels, options.settings.upscaler);
   if (!plan.upscale || !item.width || !item.height)
     throw new UpscaleError(SKIP_REASON_LABELS[plan.upscale ? "missing-dimensions" : plan.reason]);
   // Checked for every upscaler: AI upscalers generally work on colour only.

@@ -120,22 +120,24 @@ beforeEach(() => {
 
 describe("libraryFilterOptions", () => {
   it.each([
-    ["candidates", { candidatesForMegapixels: 2, usage: undefined, withCopyOnly: false }],
-    ["all", { candidatesForMegapixels: undefined, usage: undefined, withCopyOnly: false }],
-    ["unused", { candidatesForMegapixels: undefined, usage: "unused", withCopyOnly: false }],
-    ["used-with-copy", { candidatesForMegapixels: undefined, usage: "used", withCopyOnly: true }],
-    ["unused-with-copy", { candidatesForMegapixels: undefined, usage: "unused", withCopyOnly: true }],
+    ["candidates", { candidatesFor: { targetMegapixels: 2, upscaler: "cloudflare-images" }, usage: undefined, withCopyOnly: false }],
+    ["all", { candidatesFor: undefined, usage: undefined, withCopyOnly: false }],
+    ["unused", { candidatesFor: undefined, usage: "unused", withCopyOnly: false }],
+    ["used-with-copy", { candidatesFor: undefined, usage: "used", withCopyOnly: true }],
+    ["unused-with-copy", { candidatesFor: undefined, usage: "unused", withCopyOnly: true }],
   ] as const)("maps %s", (filter, expected) => {
-    expect(libraryFilterOptions(filter, 2)).toEqual(expected);
+    expect(libraryFilterOptions(filter, { targetMegapixels: 2, upscaler: "cloudflare-images" })).toEqual(expected);
   });
 
   it("covers every library filter", () => {
-    for (const filter of LIBRARY_FILTERS) expect(libraryFilterOptions(filter, 2)).toHaveProperty("usage");
+    for (const filter of LIBRARY_FILTERS)
+      expect(libraryFilterOptions(filter, { targetMegapixels: 2, upscaler: "cloudflare-images" })).toHaveProperty("usage");
   });
 
   it("only ever lists unused images in the cleanup views, since their selection deletes images", () => {
     expect(CLEANUP_FILTERS.size).toBeGreaterThan(0);
-    for (const filter of CLEANUP_FILTERS) expect(libraryFilterOptions(filter, 2).usage).toBe("unused");
+    for (const filter of CLEANUP_FILTERS)
+      expect(libraryFilterOptions(filter, { targetMegapixels: 2, upscaler: "cloudflare-images" }).usage).toBe("unused");
   });
 });
 

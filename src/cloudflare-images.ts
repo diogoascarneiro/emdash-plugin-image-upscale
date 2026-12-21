@@ -46,10 +46,20 @@ export async function upscaleWithCloudflareImages(request: ImagesUpscaleRequest,
   }
   const contentType = response.headers.get("content-type") ?? "unknown";
   if (!contentType.startsWith("image/webp")) {
+    const reasons = imagesWarnings(response.headers.get("warning"));
     throw new UpscaleError(
-      `Cloudflare Images returned ${contentType} instead of an upscaled WebP. AI upscaling only runs ` +
-        "on a Cloudflare zone with Image Transformations on, for images served from that zone.",
+      reasons.length > 0
+        ? `Cloudflare Images returned ${contentType} instead of an upscaled WebP: ${reasons.join("; ")}.`
+        : `Cloudflare Images returned ${contentType} instead of an upscaled WebP. AI upscaling only runs ` +
+            "on a Cloudflare zone with Image Transformations on, for images served from that zone.",
     );
   }
   return readCappedBody(response, "Cloudflare Images");
+}
+
+// Cloudflare explains a fallback in `Warning: cf-images 299 "<reason>"` headers; the cache one shows on every response here.
+function imagesWarnings(header: string | null): string[] {
+  return [...(header ?? "").matchAll(/cf-images \d+ "([^"]+)"/g)]
+    .map((match) => match[1])
+    .filter((reason) => !reason.startsWith("cache-control"));
 }
