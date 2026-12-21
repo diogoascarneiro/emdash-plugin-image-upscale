@@ -34,9 +34,9 @@ up originals nothing uses.
 
 ## Requirements
 
-- EmDash **1.8.x** on Cloudflare Workers, with **Postgres** (for example through Hyperdrive). The plugin reads EmDash's
-  tables directly for fast library filters and usage checks, so it is tied to EmDash's schema and may need an update
-  after an EmDash upgrade.
+- EmDash **1.8.x** on Cloudflare Workers, with **Postgres** (for example through Hyperdrive) or **D1**. The plugin reads
+  EmDash's tables directly for fast library filters and usage checks, so it is tied to EmDash's schema and may need an
+  update after an EmDash upgrade.
 - EmDash's media usage index (EmDash 1.8+). The Cleanup views stay empty with a warning until the index is complete
   (`npx emdash media repair-usage`).
 - React in the Astro config (`@astrojs/react`). The admin UI's components (Kumo and Phosphor icons) come with the
@@ -57,15 +57,29 @@ out.
 | Local dev and sites behind Cloudflare Access | Don't work (see below)                                                                    | Work: the plugin sends the image bytes (local dev needs `wrangler login`; it uses your account's credits) |
 | Cost                                         | One Images transformation per upscale (5,000 a month free, then billed per 1,000)         | Billed per image through AI Gateway credits                                                               |
 
-| Workers AI model                                                                                                | Output                                                                         | About, per image |
-| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------- |
-| [Pruna](https://developers.cloudflare.com/ai/models/pruna/p-image-upscale/)                                     | WebP or PNG, to the target, up to 4000 px. Optional "enhance fine details"     | $0.005           |
-| [Recraft Crisp](https://developers.cloudflare.com/ai/models/recraft-ai/recraft-crisp-upscale/)                  | Lossless WebP or PNG, always 4×, up to 4096 px per side; the target only picks | $0.004           |
-| [Topaz Gigapixel Standard 2](https://developers.cloudflare.com/ai/models/topaz/gigapixel-standard-2/)           | PNG or JPEG, to the target, up to 4000 px. Can't read WebP originals           | $0.12            |
-| [Topaz Gigapixel High Fidelity 3](https://developers.cloudflare.com/ai/models/topaz/gigapixel-high-fidelity-3/) | PNG or JPEG, like Standard 2. Tuned for photos, and the slowest                | $0.12            |
+### Comparing the upscalers
 
-Prices were measured at a 2 MP target. The batch confirm shows an estimate before a batch starts. For images with
-transparent areas, Topaz Gigapixel High Fidelity 3 did best in testing, and even its results may not be perfect.
+| Upscaler                                                                                                        | Reads           | Saves as             | Output size                                    | About, per image |
+| --------------------------------------------------------------------------------------------------------------- | --------------- | -------------------- | ---------------------------------------------- | ---------------- |
+| Cloudflare Images                                                                                               | PNG, JPEG, WebP | WebP                 | The target, up to 2560 px per side             | See above        |
+| [Pruna](https://developers.cloudflare.com/ai/models/pruna/p-image-upscale/)                                     | PNG, JPEG, WebP | WebP or PNG          | The target in whole megapixels, up to 4000 px  | $0.005           |
+| [Recraft Crisp](https://developers.cloudflare.com/ai/models/recraft-ai/recraft-crisp-upscale/)                  | PNG, JPEG, WebP | Lossless WebP or PNG | Always 4× the original, up to 4096 px per side | $0.004           |
+| [Topaz Gigapixel Standard 2](https://developers.cloudflare.com/ai/models/topaz/gigapixel-standard-2/)           | PNG, JPEG       | PNG or JPEG          | The target, up to 4000 px                      | $0.12            |
+| [Topaz Gigapixel High Fidelity 3](https://developers.cloudflare.com/ai/models/topaz/gigapixel-high-fidelity-3/) | PNG, JPEG       | PNG or JPEG          | The target, up to 4000 px                      | $0.12            |
+
+- **Cloudflare Images** is the default and the simplest: no `AI` binding or credits, and the first 5,000 upscales a
+  month are free. It can't upscale images it can't download (see below).
+- **Pruna** has one extra setting, **Enhance fine details**: sharper textures, but the model may invent detail in small
+  text or diagrams. Turn it off for screenshots and diagrams.
+- **Recraft Crisp** is the cheapest model. It always makes the image 4× larger, so the target only decides which images
+  get upscaled: an 800×600 image becomes 3200×2400 whether the target is 2 or 4 MP.
+- **Topaz Gigapixel Standard 2 and High Fidelity 3** are the most expensive. High Fidelity 3 is tuned for photos and is
+  the slowest, up to about a minute per image. Neither reads WebP, so WebP originals are skipped. If the saved output
+  format is WebP, they save PNG instead.
+- **Images with transparent areas.** Upscaling will probably fill them in with black or a solid colour. Topaz Gigapixel
+  High Fidelity 3 did best in testing, and even its results may not be perfect.
+
+Prices were measured at a 2 MP target. The batch confirm shows an estimate before a batch starts.
 
 **Cloudflare Images** downloads each image from its public URL, so `/_emdash/api/media/file/*` must not sit behind
 Cloudflare Access or similar, and the image must be served from the same zone. The plugin shows a warning when it can't
@@ -171,8 +185,20 @@ storage as the admin.
 ## Using it
 
 Open the **Image upscale** group in the EmDash admin sidebar: Media library, Cleanup, Batch jobs and Settings
-(`/_emdash/admin/plugins/image-upscale/library`). Settings sets the upscaler, the target size, how many images run at
-once, and automatic upscaling. Each opened image has its own URL, so Back and shared links work.
+(`/_emdash/admin/plugins/image-upscale/library`). Each opened image has its own URL, so Back and shared links work.
+
+### Settings
+
+| Setting                         | Default           | What it does                                                                                           |
+| ------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------ |
+| Upscaler                        | Cloudflare Images | Which upscaler runs. The Workers AI models are greyed out without the `AI` binding                     |
+| Target                          | 2 MP              | Images below it can be upscaled (1–4 MP). Each image page can pick its own target                      |
+| Output format                   | WebP              | WebP, PNG or JPEG, limited to what the upscaler can save (Workers AI models only)                      |
+| Enhance fine details            | On                | Pruna only                                                                                             |
+| AI Gateway                      | `default`         | The gateway Workers AI requests go through                                                             |
+| Images at a time                | 4                 | How many images upscale at once (1–4): batches in the browser or on the queue, and automatic upscaling |
+| Upscale new uploads             | Off               | Queues every new upload below the target. Needs the queue. Skips images with transparency              |
+| Delete originals after 24 hours | Off               | With automatic upscaling, deletes the original a day later if nothing uses it                          |
 
 Older post revisions aren't checked before a delete. If an editor restores a revision that used a deleted image, the
 image shows as missing. The admin says so next to every delete option.

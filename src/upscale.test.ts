@@ -7,6 +7,7 @@ import { DEFAULT_SETTINGS, planUpscale, publicErrorMessage, UpscaleError, type U
 import { hasTransparency } from "./transparency";
 import { env as workersEnv } from "cloudflare:workers";
 import {
+  checkImagesReachable,
   countLibraryImages,
   deleteMediaIfUnused,
   findLinkedFileKeys,
@@ -682,6 +683,18 @@ describe("listLibraryImages candidate filter per upscaler", () => {
     const pruna = (await filterFor("pruna")).statement;
     expect(pruna).toContain("floor(");
     expect((await filterFor("topaz-standard-2")).statement).toContain("floor(");
+  });
+});
+
+describe("checkImagesReachable", () => {
+  it("answers no without fetching when the site has no public URL or a local one", async () => {
+    const { db } = fakeDb(() => [{ storage_key: "01KW49JZQJG5KX8Y2PNSYY2NF8.jpg" }]);
+    requestContext.db = db;
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    for (const url of [(path: string) => path, (path: string) => `http://localhost:4321${path}`])
+      expect(await checkImagesReachable({ url } as unknown as PluginContext)).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
   });
 });
 

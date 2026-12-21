@@ -1,10 +1,11 @@
 import { CacheNamespace, getI18nConfig, getRequestContext, invalidateObjectCache, type PluginContext } from "emdash";
-import { sql, type Kysely, type RawBuilder } from "kysely";
+import { PostgresAdapter, sql, type Kysely, type RawBuilder } from "kysely";
 import { upscaleWithCloudflareImages } from "./cloudflare-images";
 import { COPIES_COLLECTION, findCopies, forgetMedia, recordCopy } from "./copies";
 import { hasTransparency, isKnownTransparent, mightHaveTransparency, rememberTransparent, TRANSPARENT_COLLECTION } from "./transparency";
 import { isAiBinding, runUpscaleModel, type AiBinding } from "./model";
 import { runWithConcurrency } from "./pool";
+import * as sqlite from "./sqlite";
 import {
   archivedOriginalFilename,
   effectiveOutputFormat,
@@ -27,12 +28,21 @@ import {
   type UpscaleSettings,
 } from "./plan";
 
-// Plugins get no official DB handle; the request/cron context carries the scoped Hyperdrive connection.
-// Everything that touches it is Postgres-only and depends on EmDash internals (media, ec_*, revisions tables).
+// Plugins get no official DB handle; the request/cron context carries the scoped database connection.
+// Everything that touches it depends on EmDash internals (media, ec_*, revisions tables).
 function getDb(): Kysely<unknown> {
   const db = getRequestContext()?.db;
   if (!isKysely(db)) throw new Error("No EmDash database in the current request context");
   return db;
+}
+
+/** EmDash's own check: Postgres when the adapter is Kysely's PostgresAdapter, otherwise SQLite or D1. */
+function isPostgres(db: Kysely<unknown>): boolean {
+  const adapter: unknown = db.getExecutor().adapter;
+  if (adapter instanceof PostgresAdapter) return true;
+  for (let proto = Object.getPrototypeOf(adapter); proto; proto = Object.getPrototypeOf(proto))
+    if (proto.constructor?.name === "PostgresAdapter") return true;
+  return false;
 }
 
 function isKysely(value: unknown): value is Kysely<unknown> {
@@ -154,6 +164,10 @@ const LIBRARY_ORDER: Record<LibrarySort, RawBuilder<unknown>> = {
   oldest: sql`created_at ASC, id ASC`,
   smallest: sql`width::float8 * height ASC NULLS LAST, id ASC`,
 };
+const SQLITE_LIBRARY_ORDER: Record<LibrarySort, RawBuilder<unknown>> = {
+  ...LIBRARY_ORDER,
+  smallest: sql`CAST(width AS REAL) * height ASC NULLS LAST, id ASC`,
+};
 
 /**
  * The same checks as planUpscale, in SQL, so page counts only include images that can be upscaled.
@@ -198,6 +212,15 @@ const LARGEST_COPY_JOIN = sql`LEFT JOIN LATERAL (
     ORDER BY c.width::float8 * c.height DESC NULLS LAST
     LIMIT 1
   ) copy ON true`;
+
+// SQLite has no LATERAL, so every copy is ranked per original and the largest joined.
+const SQLITE_LARGEST_COPY_JOIN = sql`LEFT JOIN (
+    SELECT json_extract(p.data, '$.originalId') AS copy_original_id, c.id AS copy_id, c.filename AS copy_filename,
+      c.mime_type AS copy_mime_type, c.width AS copy_width, c.height AS copy_height, c.storage_key AS copy_storage_key,
+      ROW_NUMBER() OVER (PARTITION BY json_extract(p.data, '$.originalId') ORDER BY CAST(c.width AS REAL) * c.height DESC NULLS LAST) AS copy_rank
+    FROM _plugin_storage p JOIN media c ON c.id = json_extract(p.data, '$.copyId')
+    WHERE p.plugin_id = ${PLUGIN_ID} AND p.collection = ${COPIES_COLLECTION} AND c.status = 'ready'
+  ) copy ON copy.copy_original_id = media.id AND copy.copy_rank = 1`;
 
 // Media ids and storage keys start with a 26-character ULID, which is what these tables store or embed in URLs.
 const ULID_PATTERN = "[0-9A-HJKMNP-TV-Z]{26}";
@@ -245,6 +268,7 @@ function idIn(ids: RawBuilder<unknown>): RawBuilder<unknown> {
  */
 export async function findLinkedFileKeys(): Promise<string[]> {
   const db = getDb();
+  if (!isPostgres(db)) return sqliteLinkedFileKeys(db, await contentCollectionSlugs(db), sql`TRUE`);
   const { rows } = await sql<{ key: string }>`
     SELECT DISTINCT key FROM (${linkedKeysIn(await contentCollectionSlugs(db), sql`TRUE`)}) linked`.execute(db);
   return rows.map((row) => row.key);
@@ -264,6 +288,24 @@ function linkedKeysIn(collections: readonly string[], where: RawBuilder<unknown>
     sql` UNION ALL `,
   );
   return sql`SELECT token[1] AS key FROM (${documents}) d, regexp_matches(d.doc, ${`/api/media/file/(${ULID_PATTERN})`}, 'g') AS token`;
+}
+
+/** findLinkedFileKeys for SQLite: one query per collection, since D1 takes at most 5 parts in a UNION. */
+async function sqliteLinkedFileKeys(db: Kysely<unknown>, collections: readonly string[], where: RawBuilder<unknown>): Promise<string[]> {
+  const keys = new Set<string>();
+  await runWithConcurrency(collections, SCANS_AT_A_TIME, async (slug) => {
+    for (const key of await sqlite.linkedFileKeysIn(db, `ec_${slug}`, where)) keys.add(key);
+  });
+  return [...keys];
+}
+
+/** The ULIDs in the tables outside content that can name an image; SQLite's part of usedMediaIds. */
+async function sqliteOtherTableUlids(db: Kysely<unknown>): Promise<string[]> {
+  const ulids = new Set<string>();
+  await runWithConcurrency(OTHER_REFERENCE_TABLES, SCANS_AT_A_TIME, async ([table, , where]) => {
+    for (const ulid of await sqlite.ulidsIn(db, table, where ?? sql`TRUE`)) ulids.add(ulid);
+  });
+  return [...ulids];
 }
 
 export interface SiteInfo {
@@ -301,8 +343,9 @@ export async function findEntryInfo(entries: ReadonlyArray<{ collection: string;
     if (known.has(collection)) byCollection.set(collection, [...(byCollection.get(collection) ?? []), id]);
   const found: EntryInfo[] = [];
   for (const [collection, ids] of byCollection) {
+    const idMatches = isPostgres(db) ? sql`id = ANY(${ids}::text[])` : sql`id IN ${sqlite.jsonValues(ids)}`;
     const { rows } = await sql<{ id: string; locale: string | null; translation_group: string | null; slug: string | null }>`
-      SELECT id, locale, translation_group, slug FROM ${sql.table(`ec_${collection}`)} WHERE id = ANY(${ids}::text[])`.execute(db);
+      SELECT id, locale, translation_group, slug FROM ${sql.table(`ec_${collection}`)} WHERE ${idMatches}`.execute(db);
     for (const row of rows)
       found.push({ collection, id: row.id, locale: row.locale, translationGroup: row.translation_group, slug: row.slug });
   }
@@ -318,13 +361,26 @@ interface ScopeInputs {
   linkedFileKeys: readonly string[];
   /** Known content collections, for finding what entries link to; empty unless searching or filtering by one. */
   collections: readonly string[];
+  /** On SQLite, the id sets Postgres finds in subqueries, looked up beforehand. */
+  sqlite: SqliteScopeInputs | null;
+}
+
+interface SqliteScopeInputs {
+  /** ULIDs in the tables outside content, when filtering by usage. */
+  otherUlids: readonly string[];
+  /** File keys linked from entries whose slug matches the search. */
+  searchLinkedKeys: readonly string[];
+  /** File keys linked from the filtered collection's entries. */
+  collectionLinkedKeys: readonly string[];
 }
 
 /**
  * The FROM and WHERE shared by the library page and its counts. ctx.media.list() is cursor-only with
  * no size filter or search, so numbered pages and the filters read the media table directly.
  */
-function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">, { linkedFileKeys, collections }: ScopeInputs) {
+function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">, inputs: ScopeInputs) {
+  if (inputs.sqlite) return sqliteLibraryScope(options, inputs.linkedFileKeys, inputs.sqlite);
+  const { linkedFileKeys, collections } = inputs;
   const candidates = options.candidatesFor ? upscaleCandidateFilter(options.candidatesFor) : sql``;
   const pattern = options.search ? likePattern(options.search) : "";
   // A file key is its storage key's ULID; content that only links to a file isn't in EmDash's usage index.
@@ -354,23 +410,74 @@ function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">, 
   };
 }
 
-async function scopeInputs(options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<ScopeInputs> {
+/**
+ * Lowercases A-Z only, like SQLite's lower(), so both sides fold the same way.
+ * shortcut: so "école" misses "ÉCOLE", which Postgres's ILIKE finds; needs case folding in JS if that matters.
+ */
+function sqliteSearchTerm(search: string | undefined): string | undefined {
+  return search?.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+/** libraryScope on SQLite: each id set is an IN, which SQLite runs once, instead of Postgres's single EXISTS. */
+function sqliteLibraryScope(
+  options: Omit<LibraryQuery, "page" | "perPage" | "sort">,
+  linkedFileKeys: readonly string[],
+  inputs: SqliteScopeInputs,
+) {
+  const candidates = options.candidatesFor ? sqlite.upscaleCandidateFilter(options.candidatesFor) : sql``;
+  const term = sqliteSearchTerm(options.search);
+  // instr, not LIKE: D1 caps LIKE patterns at 50 bytes.
+  const search = term
+    ? sql`AND (instr(lower(media.filename), ${term}) > 0
+        OR media.id IN (${indexedUses(sql`instr(lower(s.content_slug), ${term}) > 0`)})
+        OR ${sqlite.fileKey(sql`media.storage_key`)} IN ${sqlite.jsonValues(inputs.searchLinkedKeys)})`
+    : sql``;
+  const collection =
+    options.collection && options.usage !== "unused"
+      ? sql`AND (media.id IN (${indexedUses(sql`s.collection_slug = ${options.collection}`)})
+          OR ${sqlite.fileKey(sql`media.storage_key`)} IN ${sqlite.jsonValues(inputs.collectionLinkedKeys)})`
+      : sql``;
+  const ids = options.ids ? sql`AND media.id IN ${sqlite.jsonValues(options.ids)}` : sql``;
+  // One list for ids and file keys, bound once: it holds every ULID in the other tables.
+  const ulids = sqlite.jsonValues([...inputs.otherUlids, ...linkedFileKeys]);
+  const used = sql`(media.id IN (${indexedUses(sql`TRUE`)}) OR media.id IN ${ulids} OR ${sqlite.fileKey(sql`media.storage_key`)} IN ${ulids})`;
+  const usage = options.usage === "unused" ? sql`AND NOT ${used}` : options.usage === "used" ? sql`AND ${used}` : sql``;
+  const withCopy = options.withCopyOnly ? sql`AND copy.copy_id IS NOT NULL` : sql``;
+  return {
+    from: sql`FROM media ${SQLITE_LARGEST_COPY_JOIN}`,
+    where: sql`WHERE status = 'ready' AND mime_type LIKE 'image/%' ${candidates} ${search} ${collection} ${ids} ${usage} ${withCopy}`,
+  };
+}
+
+async function scopeInputs(db: Kysely<unknown>, options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<ScopeInputs> {
+  const filtersByCollection = Boolean(options.collection && options.usage !== "unused");
   const [linkedFileKeys, collections] = await Promise.all([
     options.usage ? (options.linkedFileKeys ?? findLinkedFileKeys()) : [],
-    options.search || (options.collection && options.usage !== "unused") ? contentCollectionSlugs(getDb()) : [],
+    options.search || filtersByCollection ? contentCollectionSlugs(db) : ([] as string[]),
   ]);
-  return { linkedFileKeys, collections };
+  if (isPostgres(db)) return { linkedFileKeys, collections, sqlite: null };
+  const term = sqliteSearchTerm(options.search);
+  const [otherUlids, searchLinkedKeys, collectionLinkedKeys] = await Promise.all([
+    options.usage ? sqliteOtherTableUlids(db) : [],
+    term ? sqliteLinkedFileKeys(db, collections, sql`instr(lower(t.slug), ${term}) > 0`) : [],
+    filtersByCollection && options.collection && collections.includes(options.collection)
+      ? sqliteLinkedFileKeys(db, [options.collection], sql`TRUE`)
+      : [],
+  ]);
+  return { linkedFileKeys, collections, sqlite: { otherUlids, searchLinkedKeys, collectionLinkedKeys } };
 }
 
 export async function countLibraryImages(options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<number> {
-  const { from, where } = libraryScope(options, await scopeInputs(options));
-  const { rows } = await sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(getDb());
+  const db = getDb();
+  const { from, where } = libraryScope(options, await scopeInputs(db, options));
+  const { rows } = await sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(db);
   return Number(rows[0]?.total ?? 0);
 }
 
 export async function listLibraryImages(options: LibraryQuery): Promise<LibraryPage> {
   const db = getDb();
-  const { from, where } = libraryScope(options, await scopeInputs(options));
+  const { from, where } = libraryScope(options, await scopeInputs(db, options));
+  const order = (isPostgres(db) ? LIBRARY_ORDER : SQLITE_LIBRARY_ORDER)[options.sort ?? "newest"];
 
   const [{ rows }, { rows: countRows }] = await Promise.all([
     sql<{
@@ -393,9 +500,7 @@ export async function listLibraryImages(options: LibraryQuery): Promise<LibraryP
          copy_id, copy_filename, copy_mime_type, copy_width, copy_height, copy_storage_key,
          ${IS_TRANSPARENT} AS transparent
        ${from} ${where}
-       ORDER BY ${LIBRARY_ORDER[options.sort ?? "newest"]} LIMIT ${options.perPage} OFFSET ${(options.page - 1) * options.perPage}`.execute(
-      db,
-    ),
+       ORDER BY ${order} LIMIT ${options.perPage} OFFSET ${(options.page - 1) * options.perPage}`.execute(db),
     sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(db),
   ]);
 
@@ -498,23 +603,30 @@ export async function findMediaUsage(
   const db = getDb();
   const storageKey = await getStorageKey(db, mediaId);
   if (!storageKey) throw new UpscaleError(`Media item not found: ${mediaId}`);
-  const idPattern = likePattern(mediaId);
-  const keyPattern = likePattern(storageKey);
-  const matches = (column: RawBuilder<unknown>) =>
-    sql`(${column} LIKE ${idPattern} ESCAPE '\\' OR ${column} LIKE ${keyPattern} ESCAPE '\\')`;
+  const postgres = isPostgres(db);
+  // instr on SQLite: D1 caps LIKE patterns at 50 bytes.
+  const contains = (column: RawBuilder<unknown>, text: string) =>
+    postgres ? sql`${column} LIKE ${likePattern(text)} ESCAPE '\\'` : sql`instr(${column}, ${text}) > 0`;
+  const matches = (column: RawBuilder<unknown>) => sql`(${contains(column, mediaId)} OR ${contains(column, storageKey)})`;
+  // The whole row as text, and its title column if it has one.
+  const rowColumns = async (table: string) => {
+    if (postgres) return { text: sql`row_to_json(t)::text`, title: sql`row_to_json(t)->>'title'` };
+    const columns = await sqlite.tableColumns(db, table);
+    return { text: sqlite.rowText(columns), title: columns.includes("title") ? sql`t.title` : sql`NULL` };
+  };
 
   // Without content, still look for links to the file, which EmDash's usage index doesn't track.
-  const linkPattern = likePattern(`/api/media/file/${storageKey.slice(0, 26)}`);
-  const contentMatches =
-    options.includeContent === false ? (column: RawBuilder<unknown>) => sql`${column} LIKE ${linkPattern} ESCAPE '\\'` : matches;
+  const link = `/api/media/file/${storageKey.slice(0, 26)}`;
+  const contentMatches = options.includeContent === false ? (column: RawBuilder<unknown>) => contains(column, link) : matches;
 
   const scanContent = async (): Promise<MediaUsage["entries"]> => {
     const slugs = await contentCollectionSlugs(db);
     const perCollection: MediaUsage["entries"][] = [];
     await runWithConcurrency([...slugs.entries()], SCANS_AT_A_TIME, async ([index, slug]) => {
+      const row = await rowColumns(`ec_${slug}`);
       const { rows } = await sql<{ id: string; title: string | null }>`
-            SELECT t.id, row_to_json(t)->>'title' AS title FROM ${sql.table(`ec_${slug}`)} t
-            WHERE ${contentMatches(sql`row_to_json(t)::text`)}
+            SELECT t.id, ${row.title} AS title FROM ${sql.table(`ec_${slug}`)} t
+            WHERE ${contentMatches(row.text)}
               OR EXISTS (SELECT 1 FROM revisions r WHERE r.id = t.draft_revision_id AND ${contentMatches(sql`r.data`)})
             LIMIT ${options.entriesPerCollection ?? 20}`.execute(db);
       perCollection[index] = rows.map((row) => ({ collection: slug, id: row.id, title: row.title }));
@@ -524,9 +636,8 @@ export async function findMediaUsage(
   const scanOtherTables = async (): Promise<string[]> => {
     const found: Array<string | null> = [];
     await runWithConcurrency([...OTHER_REFERENCE_TABLES.entries()], SCANS_AT_A_TIME, async ([index, [table, label, where]]) => {
-      const { rows } = await sql`SELECT 1 FROM ${otherTableRows(table, where)} AND ${matches(sql`row_to_json(t)::text`)} LIMIT 1`.execute(
-        db,
-      );
+      const { text } = await rowColumns(table);
+      const { rows } = await sql`SELECT 1 FROM ${otherTableRows(table, where)} AND ${matches(text)} LIMIT 1`.execute(db);
       found[index] = rows.length > 0 ? label : null;
     });
     // Two byline tables share a label.
@@ -568,7 +679,33 @@ async function swapMediaFiles(
     if (Number(result.numAffectedRows ?? 0) !== 2)
       throw new UpscaleError("The media item changed while it was being upscaled; nothing was replaced");
   };
+  if (!isPostgres(db)) return sqliteSwapMediaFiles(db, swap);
   await (db.isTransaction ? run(db) : db.transaction().execute(run));
+}
+
+/**
+ * swapMediaFiles for SQLite and D1, which has no transactions. One statement is atomic, and SQLite runs
+ * writes one at a time, so checking both storage keys up front means both rows change or neither does.
+ */
+async function sqliteSwapMediaFiles(db: Kysely<unknown>, swap: Parameters<typeof swapMediaFiles>[1]): Promise<void> {
+  const result = await sql`
+    UPDATE media AS target SET
+      storage_key = source.storage_key,
+      filename = CASE WHEN target.id = ${swap.archiveId} THEN ${swap.archivedFilename} ELSE source.filename END,
+      mime_type = source.mime_type,
+      size = source.size,
+      width = source.width,
+      height = source.height,
+      blurhash = source.blurhash,
+      dominant_color = source.dominant_color,
+      content_hash = source.content_hash
+    FROM media AS source
+    WHERE ((target.id = ${swap.originalId} AND source.id = ${swap.archiveId}) OR (target.id = ${swap.archiveId} AND source.id = ${swap.originalId}))
+      AND (SELECT count(*) FROM media g
+        WHERE (g.id = ${swap.originalId} AND g.storage_key = ${swap.originalKey}) OR (g.id = ${swap.archiveId} AND g.storage_key = ${swap.upscaledKey})) = 2
+  `.execute(db);
+  if (Number(result.numAffectedRows ?? 0) !== 2)
+    throw new UpscaleError("The media item changed while it was being upscaled; nothing was replaced");
 }
 
 /** Only removes the upload if it still holds the upscaled file; after a committed swap it holds the original. */
@@ -601,15 +738,22 @@ const MIN_COPY_AREA_RATIO = 0.9;
  */
 export async function findUnlinkedCopies(): Promise<Array<{ originalId: string; copyId: string }>> {
   const minArea = MIN_SCALE * MIN_SCALE * MIN_OUTPUT_AREA_RATIO;
+  const db = getDb();
+  const postgres = isPostgres(db);
+  const columns = postgres
+    ? sql`regexp_replace(filename, '\\.[^.]*$', '') AS base, mime_type, width::float8 AS w, height::float8 AS h`
+    : sql`${sqlite.baseName(sql`filename`)} AS base, mime_type, CAST(width AS REAL) AS w, CAST(height AS REAL) AS h`;
+  const notArchived = postgres ? sql`filename !~ ${ARCHIVED_ORIGINAL_SQL_PATTERN}` : sql`NOT ${sqlite.isArchivedOriginal(sql`filename`)}`;
+  const notUpscaled = postgres ? sql`base !~ '-upscaled$'` : sql`base NOT GLOB '*-upscaled'`;
   const { rows } = await sql<{ original_id: string; copy_id: string }>`
     WITH m AS (
-      SELECT id, regexp_replace(filename, '\\.[^.]*$', '') AS base, mime_type, width::float8 AS w, height::float8 AS h, created_at
+      SELECT id, ${columns}, created_at
       FROM media
       WHERE status = 'ready' AND mime_type LIKE 'image/%' AND width > 0 AND height > 0
-        AND filename !~ ${ARCHIVED_ORIGINAL_SQL_PATTERN}
+        AND ${notArchived}
     ),
     named_originals AS (
-      SELECT base, min(id) AS id FROM m WHERE base !~ '-upscaled$' GROUP BY base HAVING count(*) = 1
+      SELECT base, min(id) AS id FROM m WHERE ${notUpscaled} GROUP BY base HAVING count(*) = 1
     ),
     non_webp_originals AS (
       SELECT base, min(id) AS id FROM m WHERE mime_type <> 'image/webp' GROUP BY base HAVING count(*) = 1
@@ -628,7 +772,7 @@ export async function findUnlinkedCopies(): Promise<Array<{ originalId: string; 
       AND NOT EXISTS (
         SELECT 1 FROM _plugin_storage s WHERE s.plugin_id = ${PLUGIN_ID} AND s.collection = ${COPIES_COLLECTION} AND s.id = c.id
       )
-  `.execute(getDb());
+  `.execute(db);
   return rows.map((row) => ({ originalId: row.original_id, copyId: row.copy_id }));
 }
 
@@ -674,7 +818,8 @@ export async function checkImagesReachable(ctx: PluginContext): Promise<boolean 
   const storageKey = rows[0]?.storage_key;
   if (!storageKey) return null;
   const url = ctx.url(mediaFileUrl(storageKey));
-  if (LOCAL_HOSTNAMES.has(new URL(url).hostname)) return false;
+  // A relative URL means the site has no public URL configured to fetch from.
+  if (!URL.canParse(url) || LOCAL_HOSTNAMES.has(new URL(url).hostname)) return false;
   try {
     const response = await fetch(url, {
       headers: { Accept: "image/webp" },
