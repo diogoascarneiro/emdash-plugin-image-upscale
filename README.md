@@ -229,8 +229,8 @@ To try a local build in a site, pack it and install the tarball, so peer depende
 published package would:
 
 ```sh
-pnpm pack                                   # emdash-plugin-image-upscale-0.2.0.tgz
-cd ../my-site && pnpm add ../emdash-plugin-image-upscale/emdash-plugin-image-upscale-0.2.0.tgz
+pnpm pack                                   # emdash-plugin-image-upscale-0.2.1.tgz
+cd ../my-site && pnpm add ../emdash-plugin-image-upscale/emdash-plugin-image-upscale-0.2.1.tgz
 ```
 
 pnpm keeps its copy of a tarball with the same name and version. After re-packing, reinstall it in the site with

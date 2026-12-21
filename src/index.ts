@@ -18,7 +18,7 @@ export const ADMIN_PAGES = [
 export function imageUpscale(): PluginDescriptor {
   return {
     id: "image-upscale",
-    version: "0.2.0",
+    version: "0.2.1",
     format: "native",
     entrypoint: "emdash-plugin-image-upscale/plugin",
     adminEntry: "emdash-plugin-image-upscale/admin",
