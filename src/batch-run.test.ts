@@ -35,11 +35,25 @@ const plan = (createdAt: number): BrowserRunPlan => ({
 });
 
 describe("browser run plans", () => {
+  it("drops a saved upscaler choice the admin doesn't know, falling back to the current settings", () => {
+    const storage = fakeStorage();
+    const upscale = { upscaler: "removed-model", outputFormat: "png", enhanceDetails: false, aiGateway: "gw" };
+    storage.setItem("image-upscale:batch-run:old", JSON.stringify({ ...plan(1000), targetMegapixels: 3, upscale }));
+    expect(readBrowserRun("old", storage)).toMatchObject({ targetMegapixels: 3, upscale: undefined });
+  });
+
   it("reads a plan saved before the transparency option as skipping transparent images", () => {
     const storage = fakeStorage();
     const { allowTransparent: _omitted, ...older } = plan(1000);
     storage.setItem("image-upscale:batch-run:old", JSON.stringify(older));
     expect(readBrowserRun("old", storage)).toMatchObject({ allowTransparent: false });
+  });
+
+  it("keeps the upscaler and target the run was confirmed with", () => {
+    const storage = fakeStorage();
+    const upscale = { upscaler: "recraft-crisp", outputFormat: "png", enhanceDetails: false, aiGateway: "gw" } as const;
+    const id = saveBrowserRun({ ...plan(1000), targetMegapixels: 3, upscale }, storage);
+    expect(readBrowserRun(id, storage)).toMatchObject({ targetMegapixels: 3, upscale });
   });
 
   it("round-trips a saved plan and returns null for unknown or corrupt ids", () => {

@@ -2,7 +2,14 @@ import { CacheNamespace, getI18nConfig, getRequestContext, invalidateObjectCache
 import { PostgresAdapter, sql, type Kysely, type RawBuilder } from "kysely";
 import { upscaleWithCloudflareImages } from "./cloudflare-images";
 import { COPIES_COLLECTION, findCopies, forgetMedia, recordCopy } from "./copies";
-import { hasTransparency, isKnownTransparent, mightHaveTransparency, rememberTransparent, TRANSPARENT_COLLECTION } from "./transparency";
+import {
+  hasTransparency,
+  isKnownTransparent,
+  mightHaveTransparency,
+  moveTransparentMark,
+  rememberTransparent,
+  TRANSPARENT_COLLECTION,
+} from "./transparency";
 import { isAiBinding, runUpscaleModel, type AiBinding } from "./model";
 import { runWithConcurrency } from "./pool";
 import * as sqlite from "./sqlite";
@@ -154,8 +161,8 @@ export interface LibraryQuery {
   usage?: "unused" | "used";
   /** Only images with an upscaled copy. */
   withCopyOnly?: boolean;
-  /** findLinkedFileKeys(), when the caller already has it; usage filters look it up otherwise. */
-  linkedFileKeys?: readonly string[];
+  /** findUsageInputs(), when the caller already has it; usage filters look it up otherwise. */
+  usageInputs?: UsageInputs;
   sort?: LibrarySort;
 }
 
@@ -268,7 +275,10 @@ function idIn(ids: RawBuilder<unknown>): RawBuilder<unknown> {
  */
 export async function findLinkedFileKeys(): Promise<string[]> {
   const db = getDb();
-  if (!isPostgres(db)) return sqliteLinkedFileKeys(db, await contentCollectionSlugs(db), sql`TRUE`);
+  if (!isPostgres(db)) {
+    const [collections, columns] = await Promise.all([contentCollectionSlugs(db), sqlite.contentColumns(db)]);
+    return sqliteLinkedFileKeys(db, columns, collections, sql`TRUE`);
+  }
   const { rows } = await sql<{ key: string }>`
     SELECT DISTINCT key FROM (${linkedKeysIn(await contentCollectionSlugs(db), sql`TRUE`)}) linked`.execute(db);
   return rows.map((row) => row.key);
@@ -290,22 +300,40 @@ function linkedKeysIn(collections: readonly string[], where: RawBuilder<unknown>
   return sql`SELECT token[1] AS key FROM (${documents}) d, regexp_matches(d.doc, ${`/api/media/file/(${ULID_PATTERN})`}, 'g') AS token`;
 }
 
-/** findLinkedFileKeys for SQLite: one query per collection, since D1 takes at most 5 parts in a UNION. */
-async function sqliteLinkedFileKeys(db: Kysely<unknown>, collections: readonly string[], where: RawBuilder<unknown>): Promise<string[]> {
-  const keys = new Set<string>();
-  await runWithConcurrency(collections, SCANS_AT_A_TIME, async (slug) => {
-    for (const key of await sqlite.linkedFileKeysIn(db, `ec_${slug}`, where)) keys.add(key);
-  });
-  return [...keys];
+/** findLinkedFileKeys for SQLite: five collections per query, D1's UNION limit. */
+async function sqliteLinkedFileKeys(
+  db: Kysely<unknown>,
+  columns: ReadonlyMap<string, readonly string[]>,
+  collections: readonly string[],
+  where: RawBuilder<unknown>,
+): Promise<string[]> {
+  if (collections.length === 0) return [];
+  return sqlite.linkedFileKeysIn(
+    db,
+    collections.map((slug) => ({ table: `ec_${slug}`, columns: columns.get(slug) ?? [] })),
+    where,
+  );
 }
 
 /** The ULIDs in the tables outside content that can name an image; SQLite's part of usedMediaIds. */
-async function sqliteOtherTableUlids(db: Kysely<unknown>): Promise<string[]> {
-  const ulids = new Set<string>();
-  await runWithConcurrency(OTHER_REFERENCE_TABLES, SCANS_AT_A_TIME, async ([table, , where]) => {
-    for (const ulid of await sqlite.ulidsIn(db, table, where ?? sql`TRUE`)) ulids.add(ulid);
-  });
-  return [...ulids];
+function sqliteOtherTableUlids(db: Kysely<unknown>): Promise<string[]> {
+  return sqlite.ulidsIn(
+    db,
+    OTHER_REFERENCE_TABLES.map(([table, , where]) => [table, where ?? sql`TRUE`] as const),
+  );
+}
+
+/** What the usage filters read besides the media table; look it up once for several counts. */
+export interface UsageInputs {
+  linkedFileKeys: readonly string[];
+  /** SQLite only: the ULIDs in the tables outside content. Postgres matches those in SQL. */
+  otherUlids: readonly string[];
+}
+
+export async function findUsageInputs(): Promise<UsageInputs> {
+  const db = getDb();
+  const [linkedFileKeys, otherUlids] = await Promise.all([findLinkedFileKeys(), isPostgres(db) ? [] : sqliteOtherTableUlids(db)]);
+  return { linkedFileKeys, otherUlids };
 }
 
 export interface SiteInfo {
@@ -405,6 +433,7 @@ function libraryScope(options: Omit<LibraryQuery, "page" | "perPage" | "sort">, 
         : sql``;
   const withCopy = options.withCopyOnly ? sql`AND copy.copy_id IS NOT NULL` : sql``;
   return {
+    with: sql``,
     from: sql`FROM media ${LARGEST_COPY_JOIN}`,
     where: sql`WHERE status = 'ready' AND mime_type LIKE 'image/%' ${candidates} ${search} ${collection} ${ids} ${usage} ${withCopy}`,
   };
@@ -439,11 +468,12 @@ function sqliteLibraryScope(
       : sql``;
   const ids = options.ids ? sql`AND media.id IN ${sqlite.jsonValues(options.ids)}` : sql``;
   // One list for ids and file keys, bound once: it holds every ULID in the other tables.
-  const ulids = sqlite.jsonValues([...inputs.otherUlids, ...linkedFileKeys]);
-  const used = sql`(media.id IN (${indexedUses(sql`TRUE`)}) OR media.id IN ${ulids} OR ${sqlite.fileKey(sql`media.storage_key`)} IN ${ulids})`;
+  const used = sql`(media.id IN (${indexedUses(sql`TRUE`)})
+      OR media.id IN (SELECT value FROM used_ulids) OR ${sqlite.fileKey(sql`media.storage_key`)} IN (SELECT value FROM used_ulids))`;
   const usage = options.usage === "unused" ? sql`AND NOT ${used}` : options.usage === "used" ? sql`AND ${used}` : sql``;
   const withCopy = options.withCopyOnly ? sql`AND copy.copy_id IS NOT NULL` : sql``;
   return {
+    with: options.usage ? sql`WITH used_ulids(value) AS ${sqlite.jsonValues([...inputs.otherUlids, ...linkedFileKeys])} ` : sql``,
     from: sql`FROM media ${SQLITE_LARGEST_COPY_JOIN}`,
     where: sql`WHERE status = 'ready' AND mime_type LIKE 'image/%' ${candidates} ${search} ${collection} ${ids} ${usage} ${withCopy}`,
   };
@@ -451,32 +481,33 @@ function sqliteLibraryScope(
 
 async function scopeInputs(db: Kysely<unknown>, options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<ScopeInputs> {
   const filtersByCollection = Boolean(options.collection && options.usage !== "unused");
-  const [linkedFileKeys, collections] = await Promise.all([
-    options.usage ? (options.linkedFileKeys ?? findLinkedFileKeys()) : [],
+  const [usageInputs, collections] = await Promise.all([
+    options.usage ? (options.usageInputs ?? findUsageInputs()) : { linkedFileKeys: [], otherUlids: [] },
     options.search || filtersByCollection ? contentCollectionSlugs(db) : ([] as string[]),
   ]);
+  const { linkedFileKeys, otherUlids } = usageInputs;
   if (isPostgres(db)) return { linkedFileKeys, collections, sqlite: null };
   const term = sqliteSearchTerm(options.search);
-  const [otherUlids, searchLinkedKeys, collectionLinkedKeys] = await Promise.all([
-    options.usage ? sqliteOtherTableUlids(db) : [],
-    term ? sqliteLinkedFileKeys(db, collections, sql`instr(lower(t.slug), ${term}) > 0`) : [],
-    filtersByCollection && options.collection && collections.includes(options.collection)
-      ? sqliteLinkedFileKeys(db, [options.collection], sql`TRUE`)
-      : [],
+  const byCollection = filtersByCollection && options.collection && collections.includes(options.collection) ? options.collection : null;
+  const columns = term || byCollection ? await sqlite.contentColumns(db) : new Map<string, string[]>();
+  const [searchLinkedKeys, collectionLinkedKeys] = await Promise.all([
+    term ? sqliteLinkedFileKeys(db, columns, collections, sql`instr(lower(t.slug), ${term}) > 0`) : [],
+    byCollection ? sqliteLinkedFileKeys(db, columns, [byCollection], sql`TRUE`) : [],
   ]);
   return { linkedFileKeys, collections, sqlite: { otherUlids, searchLinkedKeys, collectionLinkedKeys } };
 }
 
 export async function countLibraryImages(options: Omit<LibraryQuery, "page" | "perPage" | "sort">): Promise<number> {
   const db = getDb();
-  const { from, where } = libraryScope(options, await scopeInputs(db, options));
-  const { rows } = await sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(db);
+  const scope = libraryScope(options, await scopeInputs(db, options));
+  const { rows } = await sql<{ total: string | number }>`${scope.with}SELECT COUNT(*) AS total ${scope.from} ${scope.where}`.execute(db);
   return Number(rows[0]?.total ?? 0);
 }
 
 export async function listLibraryImages(options: LibraryQuery): Promise<LibraryPage> {
   const db = getDb();
-  const { from, where } = libraryScope(options, await scopeInputs(db, options));
+  const scope = libraryScope(options, await scopeInputs(db, options));
+  const { from, where } = scope;
   const order = (isPostgres(db) ? LIBRARY_ORDER : SQLITE_LIBRARY_ORDER)[options.sort ?? "newest"];
 
   const [{ rows }, { rows: countRows }] = await Promise.all([
@@ -496,12 +527,12 @@ export async function listLibraryImages(options: LibraryQuery): Promise<LibraryP
       copy_height: number | null;
       copy_storage_key: string | null;
       transparent: boolean;
-    }>`SELECT id, filename, mime_type, width, height, size, created_at, storage_key,
+    }>`${scope.with}SELECT id, filename, mime_type, width, height, size, created_at, storage_key,
          copy_id, copy_filename, copy_mime_type, copy_width, copy_height, copy_storage_key,
          ${IS_TRANSPARENT} AS transparent
        ${from} ${where}
        ORDER BY ${order} LIMIT ${options.perPage} OFFSET ${(options.page - 1) * options.perPage}`.execute(db),
-    sql<{ total: string | number }>`SELECT COUNT(*) AS total ${from} ${where}`.execute(db),
+    sql<{ total: string | number }>`${scope.with}SELECT COUNT(*) AS total ${from} ${where}`.execute(db),
   ]);
 
   return {
@@ -608,36 +639,54 @@ export async function findMediaUsage(
   const contains = (column: RawBuilder<unknown>, text: string) =>
     postgres ? sql`${column} LIKE ${likePattern(text)} ESCAPE '\\'` : sql`instr(${column}, ${text}) > 0`;
   const matches = (column: RawBuilder<unknown>) => sql`(${contains(column, mediaId)} OR ${contains(column, storageKey)})`;
-  // The whole row as text, and its title column if it has one.
-  const rowColumns = async (table: string) => {
-    if (postgres) return { text: sql`row_to_json(t)::text`, title: sql`row_to_json(t)->>'title'` };
-    const columns = await sqlite.tableColumns(db, table);
-    return { text: sqlite.rowText(columns), title: columns.includes("title") ? sql`t.title` : sql`NULL` };
-  };
 
   // Without content, still look for links to the file, which EmDash's usage index doesn't track.
   const link = `/api/media/file/${storageKey.slice(0, 26)}`;
   const contentMatches = options.includeContent === false ? (column: RawBuilder<unknown>) => contains(column, link) : matches;
 
   const scanContent = async (): Promise<MediaUsage["entries"]> => {
-    const slugs = await contentCollectionSlugs(db);
+    const limit = options.entriesPerCollection ?? 20;
+    const [slugs, fieldColumns] = await Promise.all([contentCollectionSlugs(db), postgres ? null : sqlite.contentColumns(db)]);
+    if (fieldColumns) {
+      // Five collections per query, D1's UNION limit, each with its own LIMIT.
+      const parts = slugs.map((slug) => {
+        const columns = fieldColumns.get(slug) ?? [];
+        return sql`SELECT * FROM (SELECT ${slug} AS collection, t.id, ${columns.includes("title") ? sql`t.title` : sql`NULL`} AS title
+            FROM ${sql.table(`ec_${slug}`)} t
+            WHERE ${contentMatches(sqlite.rowText(columns))}
+              OR EXISTS (SELECT 1 FROM revisions r WHERE r.id = t.draft_revision_id AND ${contentMatches(sql`r.data`)})
+            LIMIT ${limit})`;
+      });
+      return sqlite.unionAll<MediaUsage["entries"][number]>(db, parts);
+    }
     const perCollection: MediaUsage["entries"][] = [];
     await runWithConcurrency([...slugs.entries()], SCANS_AT_A_TIME, async ([index, slug]) => {
-      const row = await rowColumns(`ec_${slug}`);
       const { rows } = await sql<{ id: string; title: string | null }>`
-            SELECT t.id, ${row.title} AS title FROM ${sql.table(`ec_${slug}`)} t
-            WHERE ${contentMatches(row.text)}
+            SELECT t.id, row_to_json(t)->>'title' AS title FROM ${sql.table(`ec_${slug}`)} t
+            WHERE ${contentMatches(sql`row_to_json(t)::text`)}
               OR EXISTS (SELECT 1 FROM revisions r WHERE r.id = t.draft_revision_id AND ${contentMatches(sql`r.data`)})
-            LIMIT ${options.entriesPerCollection ?? 20}`.execute(db);
+            LIMIT ${limit}`.execute(db);
       perCollection[index] = rows.map((row) => ({ collection: slug, id: row.id, title: row.title }));
     });
     return perCollection.flat();
   };
   const scanOtherTables = async (): Promise<string[]> => {
+    if (!postgres) {
+      const columns = await sqlite.systemTableColumns(
+        db,
+        OTHER_REFERENCE_TABLES.map(([table]) => table),
+      );
+      const parts = OTHER_REFERENCE_TABLES.map(([table, label, where], index) => {
+        const text = sqlite.rowText(columns[index]!);
+        return sql`SELECT label FROM (SELECT ${label} AS label FROM ${otherTableRows(table, where)} AND ${matches(text)} LIMIT 1)`;
+      });
+      return [...new Set((await sqlite.unionAll<{ label: string }>(db, parts)).map((row) => row.label))];
+    }
     const found: Array<string | null> = [];
     await runWithConcurrency([...OTHER_REFERENCE_TABLES.entries()], SCANS_AT_A_TIME, async ([index, [table, label, where]]) => {
-      const { text } = await rowColumns(table);
-      const { rows } = await sql`SELECT 1 FROM ${otherTableRows(table, where)} AND ${matches(text)} LIMIT 1`.execute(db);
+      const { rows } = await sql`SELECT 1 FROM ${otherTableRows(table, where)} AND ${matches(sql`row_to_json(t)::text`)} LIMIT 1`.execute(
+        db,
+      );
       found[index] = rows.length > 0 ? label : null;
     });
     // Two byline tables share a label.
@@ -891,10 +940,12 @@ export async function upscaleMedia(ctx: PluginContext, mediaId: string, options:
     throw new UpscaleError(SKIP_REASON_LABELS[plan.upscale ? "missing-dimensions" : plan.reason]);
   // Checked for every upscaler: AI upscalers generally work on colour only. The file is read even when
   // transparency is allowed, because animated and unreadable PNGs are refused either way.
+  let transparent = false;
   if (mightHaveTransparency(item.mimeType)) {
     if (!options.allowTransparent && (await isKnownTransparent(ctx, mediaId))) throw new TransparentImageError(TRANSPARENT_IMAGE_MESSAGE);
     const { bytes } = await media.readBytes(mediaId, { maxBytes: MAX_INPUT_BYTES });
-    if (hasTransparency(bytes)) {
+    transparent = hasTransparency(bytes);
+    if (transparent) {
       await rememberTransparent(ctx, mediaId);
       if (!options.allowTransparent) throw new TransparentImageError(TRANSPARENT_IMAGE_MESSAGE);
     }
@@ -955,6 +1006,7 @@ export async function upscaleMedia(ctx: PluginContext, mediaId: string, options:
     invalidateObjectCache(CacheNamespace.SETTINGS);
     resultId = mediaId;
     originalMediaId = uploaded.mediaId;
+    if (transparent) await moveTransparentMark(ctx, mediaId, uploaded.mediaId);
   }
 
   // Nothing below throws, so a queue retry never repeats a finished upscale.

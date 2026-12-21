@@ -38,7 +38,7 @@ import {
   type BatchImage,
   type BrowserRunPlan,
 } from "./batch-run";
-import { MAX_BATCH_IMAGES, UPSCALER_INFO, type UpscaleSettings } from "./plan";
+import { MAX_BATCH_IMAGES, upscaleChoice, UPSCALER_INFO, type UpscaleSettings } from "./plan";
 import { runWithConcurrency } from "./pool";
 
 const JOBS_POLL_MS = 5000;
@@ -271,6 +271,8 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
       selection: matching ? { matching: matching.filter } : { images },
       deleteOriginals,
       allowTransparent,
+      targetMegapixels: settings.targetMegapixels,
+      upscale: upscaleChoice(settings),
       label: matching ? label : pickedImagesLabel([...selection.values()], count),
       createdAt: Date.now(),
     };
@@ -298,6 +300,7 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
         selection: matching ? { matching: matching.filter } : { mediaIds: [...selection.keys()] },
         deleteOriginals,
         allowTransparent,
+        expectedSettings: { upscaler: settings.upscaler, targetMegapixels: settings.targetMegapixels },
       });
       toasts.add({ title: `Queued ${plural(job.total, "image")}`, variant: "success" });
       setConfirmOpen(false);
@@ -547,7 +550,8 @@ function JobCard({ job, onChanged }: { job: BatchJobView; onChanged: () => void 
           </span>
           <span className="text-sm text-kumo-subtle">
             {formatDateTime(job.createdAt)}
-            {job.createdBy && ` · ${job.createdBy}`} · target {job.targetMegapixels} MP
+            {job.createdBy && ` · ${job.createdBy}`}
+            {job.upscale && ` · ${UPSCALER_INFO[job.upscale.upscaler].label}`} · target {job.targetMegapixels} MP
             {job.deleteOriginals && " · deletes originals"}
             {job.allowTransparent && " · includes transparent images"}
           </span>
@@ -701,6 +705,11 @@ function failedResult(image: BatchImage, message: string): BatchItemResult {
   return { mediaId: image.id, filename: image.filename, outcome: "failed", message, resultMediaId: null };
 }
 
+/** What the run was confirmed with, sent with each request; older plans leave it to the current settings. */
+function fixedSettings({ targetMegapixels, upscale }: BrowserRunPlan) {
+  return { ...(targetMegapixels === undefined ? {} : { targetMegapixels }), ...(upscale ? { upscale } : {}) };
+}
+
 export function BatchRunPage() {
   const runId = new URLSearchParams(window.location.search).get("run");
   // Read once, then removed, so reloading this tab doesn't start the batch again.
@@ -724,7 +733,9 @@ export function BatchRunPage() {
       callRoute<UpscaleSettings>("settings"),
       "images" in selection
         ? Promise.resolve(selection.images)
-        : callRoute<{ items: BatchImage[] }>("library/matching", selection.matching).then((page) => page.items),
+        : callRoute<{ items: BatchImage[] }>("library/matching", { ...selection.matching, ...fixedSettings(plan) }).then(
+            (page) => page.items,
+          ),
     ])
       .then(([loadedSettings, loadedImages]) => {
         setSettings(loadedSettings);
@@ -749,6 +760,7 @@ export function BatchRunPage() {
               mediaId: image.id,
               deleteOriginal: plan.deleteOriginals,
               allowTransparent: plan.allowTransparent,
+              ...fixedSettings(plan),
             });
           } catch (err) {
             result = failedResult(image, errorMessage(err));
@@ -850,7 +862,8 @@ export function BatchRunPage() {
               {active ? (stopping ? "Stopping…" : "Upscaling…") : statusTitle}
             </span>
             <p className="text-sm text-kumo-subtle tabular-nums">
-              {done} of {images.length} done · {settings.imagesAtATime} at a time · target {settings.targetMegapixels} MP
+              {done} of {images.length} done · {settings.imagesAtATime} at a time ·{" "}
+              {UPSCALER_INFO[(plan.upscale ?? settings).upscaler].label} · target {plan.targetMegapixels ?? settings.targetMegapixels} MP
               {plan.deleteOriginals && " · deletes originals of unused images"}
               {plan.allowTransparent && " · includes transparent images"}
             </p>

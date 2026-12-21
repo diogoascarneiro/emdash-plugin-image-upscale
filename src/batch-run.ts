@@ -1,5 +1,5 @@
 import type { BatchCounts, BatchItemResult, LibraryFilter } from "./batch";
-import { LIBRARY_FILTERS } from "./plan";
+import { LIBRARY_FILTERS, OUTPUT_FORMATS, UPSCALERS, type UpscaleChoice } from "./plan";
 
 export interface BatchImage {
   id: string;
@@ -12,6 +12,9 @@ export interface BrowserRunPlan {
   deleteOriginals: boolean;
   /** Also upscale images with transparent areas, instead of skipping them. */
   allowTransparent: boolean;
+  /** What was confirmed, so changing Settings during the run doesn't change it. Missing on plans saved before this. */
+  targetMegapixels?: number;
+  upscale?: UpscaleChoice;
   label: string;
   createdAt: number;
 }
@@ -38,6 +41,17 @@ function isSelection(value: unknown): value is BrowserRunPlan["selection"] {
   );
 }
 
+/** A plan saved before an upscaler was removed would otherwise name one the admin can't show. */
+function isUpscaleChoice(value: unknown): value is UpscaleChoice {
+  return (
+    isRecord(value) &&
+    UPSCALERS.some((upscaler) => upscaler === value.upscaler) &&
+    OUTPUT_FORMATS.some((format) => format === value.outputFormat) &&
+    typeof value.enhanceDetails === "boolean" &&
+    typeof value.aiGateway === "string"
+  );
+}
+
 function readStoredPlan(raw: string | null): BrowserRunPlan | null {
   if (raw === null) return null;
   try {
@@ -45,7 +59,15 @@ function readStoredPlan(raw: string | null): BrowserRunPlan | null {
     if (!isRecord(plan) || !isSelection(plan.selection)) return null;
     const { deleteOriginals, label, createdAt } = plan;
     if (typeof deleteOriginals !== "boolean" || typeof label !== "string" || typeof createdAt !== "number") return null;
-    return { selection: plan.selection, deleteOriginals, allowTransparent: plan.allowTransparent === true, label, createdAt };
+    return {
+      selection: plan.selection,
+      deleteOriginals,
+      allowTransparent: plan.allowTransparent === true,
+      targetMegapixels: typeof plan.targetMegapixels === "number" ? plan.targetMegapixels : undefined,
+      upscale: isUpscaleChoice(plan.upscale) ? plan.upscale : undefined,
+      label,
+      createdAt,
+    };
   } catch {
     return null;
   }

@@ -204,7 +204,7 @@ describe("listLibraryImages collection, ids and search", () => {
     });
 
     it("finds used images of a collection, from the index and the links, in one EXISTS", async () => {
-      const { statement } = await runWith({ collection: "pages", usage: "used", linkedFileKeys: [] });
+      const { statement } = await runWith({ collection: "pages", usage: "used", usageInputs: { linkedFileKeys: [], otherUlids: [] } });
       expect(statement).toContain("s.collection_slug = $");
       expect(statement).toContain('"ec_pages"');
       expect(statement).not.toContain("NOT EXISTS");
@@ -225,7 +225,12 @@ describe("listLibraryImages collection, ids and search", () => {
         return statement.includes("COUNT(*)") ? [{ total: "7" }] : [];
       });
       requestContext.db = db;
-      const options = { search: "og", collection: "pages", usage: "used" as const, linkedFileKeys: ["K1"] };
+      const options = {
+        search: "og",
+        collection: "pages",
+        usage: "used" as const,
+        usageInputs: { linkedFileKeys: ["K1"], otherUlids: [] },
+      };
       expect(await countLibraryImages(options)).toBe(7);
       await listLibraryImages({ page: 1, perPage: 25, ...options });
       const count = statements.findIndex((statement) => statement.includes("COUNT(*)"));
@@ -240,7 +245,7 @@ describe("listLibraryImages collection, ids and search", () => {
     });
 
     it("ignores the collection in the unused views, where an image has no content", async () => {
-      const { statement } = await runWith({ collection: "pages", usage: "unused", linkedFileKeys: [] });
+      const { statement } = await runWith({ collection: "pages", usage: "unused", usageInputs: { linkedFileKeys: [], otherUlids: [] } });
       expect(statement).not.toContain("collection_slug");
       expect(statement).not.toContain('"ec_pages"');
     });

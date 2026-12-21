@@ -1,12 +1,12 @@
 import { PluginRouteError, type PluginRoute } from "emdash";
 import { z } from "astro/zod";
 import { runAutoUpscale } from "./auto-upscale";
-import { batchRoutes, libraryFilterOptions, libraryFilterSchema, requireQueueConsumer } from "./batch";
+import { batchRoutes, libraryFilterOptions, libraryFilterSchema, requireQueueConsumer, targetSchema } from "./batch";
 import {
   AI_GATEWAY_ID_PATTERN,
   MAX_BATCH_IMAGES,
   MAX_IMAGES_AT_A_TIME,
-  MAX_TARGET_MEGAPIXELS,
+  OUTPUT_FORMATS,
   publicErrorMessage,
   TRANSPARENT_IMAGE_CODE,
   UPSCALERS,
@@ -18,7 +18,7 @@ import {
   checkImagesReachable,
   deleteMediaIfUnused,
   errorFields,
-  findLinkedFileKeys,
+  findUsageInputs,
   findEntryInfo,
   findMediaUsage,
   findUnlinkedCopies,
@@ -42,7 +42,6 @@ const REACHABILITY_CACHE_MS = 10 * 60 * 1000;
 const UNREACHABLE_CACHE_MS = 60 * 1000;
 
 const mediaIdSchema = z.string().min(1).max(64);
-const targetSchema = z.number().int().min(1).max(MAX_TARGET_MEGAPIXELS);
 
 const librarySchema = libraryFilterSchema.extend({ page: z.number().int().min(1).default(1) });
 
@@ -100,7 +99,7 @@ const settingsSchema = z.object({
   autoUpscale: z.boolean(),
   upscaler: z.enum(UPSCALERS),
   targetMegapixels: targetSchema,
-  outputFormat: z.enum(["webp", "png", "jpeg"]),
+  outputFormat: z.enum(OUTPUT_FORMATS),
   autoDeleteOriginal: z.boolean(),
   enhanceDetails: z.boolean(),
   aiGateway: z.string().regex(AI_GATEWAY_ID_PATTERN),
@@ -167,10 +166,10 @@ export const routes: Record<string, PluginRoute> = {
       ]);
       const counts: Partial<Record<(typeof CLEANUP_STEPS)[number], number>> = {};
       if (usageIndexReady) {
-        const linkedFileKeys = await findLinkedFileKeys();
+        const usageInputs = await findUsageInputs();
         for (const filter of CLEANUP_STEPS) {
           const options = libraryFilterOptions(filter, settings);
-          counts[filter] = await countLibraryImages({ ...options, linkedFileKeys });
+          counts[filter] = await countLibraryImages({ ...options, usageInputs });
         }
       }
       return { counts: usageIndexReady ? counts : null, olderCopiesChecked: olderCopiesChecked ?? null };

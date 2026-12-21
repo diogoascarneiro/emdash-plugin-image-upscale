@@ -6,7 +6,7 @@ import {
   checkImagesReachable,
   deleteMediaIfUnused,
   findEntryInfo,
-  findLinkedFileKeys,
+  findUsageInputs,
   findMediaUsage,
   findUnlinkedCopies,
   hasAiBinding,
@@ -24,7 +24,7 @@ vi.mock("./upscale", () => ({
   deleteMediaIfUnused: vi.fn(),
   errorFields: (error: Error) => ({ error: error.message }),
   findEntryInfo: vi.fn(),
-  findLinkedFileKeys: vi.fn(),
+  findUsageInputs: vi.fn(),
   findMediaUsage: vi.fn(),
   findUnlinkedCopies: vi.fn(),
   hasAiBinding: vi.fn(),
@@ -325,11 +325,12 @@ describe("cleanup/summary", () => {
 
   it("looks up linked files once and shares them between the step counts", async () => {
     vi.mocked(isUsageIndexComplete).mockResolvedValue(true);
-    vi.mocked(findLinkedFileKeys).mockResolvedValue(["K1"]);
+    const usageInputs = { linkedFileKeys: ["K1"], otherUlids: ["U1"] };
+    vi.mocked(findUsageInputs).mockResolvedValue(usageInputs);
     vi.mocked(countLibraryImages).mockResolvedValue(0);
     await routes["cleanup/summary"].handler(routeContext({}));
-    expect(findLinkedFileKeys).toHaveBeenCalledTimes(1);
-    for (const call of vi.mocked(countLibraryImages).mock.calls) expect(call[0]).toMatchObject({ linkedFileKeys: ["K1"] });
+    expect(findUsageInputs).toHaveBeenCalledTimes(1);
+    for (const call of vi.mocked(countLibraryImages).mock.calls) expect(call[0]).toMatchObject({ usageInputs });
   });
 
   it("skips the counts while the usage index is incomplete", async () => {

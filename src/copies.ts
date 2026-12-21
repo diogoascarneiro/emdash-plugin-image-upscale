@@ -1,5 +1,6 @@
 import type { PluginContext, PluginStorageConfig, StorageCollection } from "emdash";
 import { z } from "astro/zod";
+import { TRANSPARENT_COLLECTION } from "./transparency";
 
 export const COPIES_COLLECTION = "upscaled_copies";
 
@@ -48,4 +49,5 @@ export async function forgetMedia(ctx: PluginContext, mediaId: string): Promise<
   const copies = copiesStorage(ctx);
   const asOriginal = await findCopies(ctx, mediaId);
   await copies.deleteMany([mediaId, ...asOriginal.map(({ copyId }) => copyId)]);
+  await ctx.storage[TRANSPARENT_COLLECTION]?.delete(mediaId);
 }

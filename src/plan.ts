@@ -80,6 +80,20 @@ export interface UpscaleSettings {
   imagesAtATime: number;
 }
 
+/**
+ * What a batch upscales with, fixed when someone confirms it with its price, so changing the settings
+ * afterwards can't switch a running batch to another model.
+ */
+export type UpscaleChoice = Pick<UpscaleSettings, "upscaler" | "outputFormat" | "enhanceDetails" | "aiGateway">;
+
+export function upscaleChoice({ upscaler, outputFormat, enhanceDetails, aiGateway }: UpscaleSettings): UpscaleChoice {
+  return { upscaler, outputFormat, enhanceDetails, aiGateway };
+}
+
+export const OUTPUT_FORMATS = ["webp", "png", "jpeg"] as const satisfies readonly OutputFormat[];
+
+export const SETTINGS_CHANGED_CODE = "SETTINGS_CHANGED";
+
 export const DEFAULT_SETTINGS: UpscaleSettings = {
   autoUpscale: false,
   upscaler: "cloudflare-images",

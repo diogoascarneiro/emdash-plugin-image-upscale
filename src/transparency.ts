@@ -94,3 +94,14 @@ export async function rememberTransparent(ctx: PluginContext, mediaId: string): 
     ctx.log.warn("image_upscale_remember_transparent_failed", { mediaId, error: error instanceof Error ? error.message : String(error) });
   }
 }
+
+/** After an in-place upscale the transparent file is on the archived item, and the original id has the opaque one. */
+export async function moveTransparentMark(ctx: PluginContext, from: string, to: string): Promise<void> {
+  try {
+    const marks = ctx.storage[TRANSPARENT_COLLECTION];
+    await marks?.put(to, { detectedAt: new Date().toISOString() });
+    await marks?.delete(from);
+  } catch (error) {
+    ctx.log.warn("image_upscale_move_transparent_failed", { from, to, error: error instanceof Error ? error.message : String(error) });
+  }
+}

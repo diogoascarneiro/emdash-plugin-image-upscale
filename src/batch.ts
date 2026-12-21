@@ -1,13 +1,20 @@
 import { PluginRouteError, type PluginContext, type PluginRoute, type PluginStorageConfig, type StorageCollection } from "emdash";
 import { z } from "astro/zod";
 import {
+  AI_GATEWAY_ID_PATTERN,
   LIBRARY_FILTERS,
   MAX_BATCH_IMAGES,
+  MAX_TARGET_MEGAPIXELS,
+  OUTPUT_FORMATS,
   planUpscale,
   publicErrorMessage,
+  SETTINGS_CHANGED_CODE,
   SKIP_REASON_LABELS,
+  upscaleChoice,
+  UPSCALERS,
   USAGE_INDEX_FILTERS,
   type LibraryFilterName,
+  type UpscaleChoice,
   type UpscaleSettings,
   hasTypeFilter,
 } from "./plan";
@@ -73,6 +80,19 @@ export function readQueueMessage(body: unknown): QueueMessage | null {
   return parsed.success ? parsed.data : null;
 }
 
+export const targetSchema = z.number().int().min(1).max(MAX_TARGET_MEGAPIXELS);
+const upscaleChoiceSchema = z.object({
+  upscaler: z.enum(UPSCALERS),
+  outputFormat: z.enum(OUTPUT_FORMATS),
+  enhanceDetails: z.boolean(),
+  aiGateway: z.string().regex(AI_GATEWAY_ID_PATTERN),
+}) satisfies z.ZodType<UpscaleChoice>;
+
+/** The settings to upscale with: the current ones, with what the batch fixed when it was confirmed. */
+function batchSettings(current: UpscaleSettings, fixed: { targetMegapixels?: number; upscale?: UpscaleChoice }): UpscaleSettings {
+  return { ...current, ...fixed.upscale, targetMegapixels: fixed.targetMegapixels ?? current.targetMegapixels };
+}
+
 const countsSchema = z.object({ replaced: z.number(), copied: z.number(), skipped: z.number(), failed: z.number() });
 
 const storedJobSchema = z.object({
@@ -83,6 +103,8 @@ const storedJobSchema = z.object({
   deleteOriginals: z.boolean(),
   /** Jobs from before this option skipped transparent images. */
   allowTransparent: z.boolean().default(false),
+  /** Jobs from before this used the settings at the time each image ran. */
+  upscale: upscaleChoiceSchema.optional(),
   createdAt: z.string(),
   createdBy: z.string().nullable(),
   retryOf: z.string().nullable(),
@@ -264,7 +286,14 @@ async function readJob(jobs: StorageCollection, jobId: string): Promise<StoredJo
 async function startJob(
   ctx: PluginContext & { user?: { email: string } },
   mediaIds: string[],
-  options: { label: string; targetMegapixels: number; deleteOriginals: boolean; allowTransparent: boolean; retryOf: string | null },
+  options: {
+    label: string;
+    targetMegapixels: number;
+    upscale: UpscaleChoice;
+    deleteOriginals: boolean;
+    allowTransparent: boolean;
+    retryOf: string | null;
+  },
 ): Promise<BatchJobView> {
   if (mediaIds.length === 0) throw PluginRouteError.badRequest("There are no images to upscale");
   const { jobs } = batchStorage(ctx);
@@ -276,6 +305,7 @@ async function startJob(
     targetMegapixels: options.targetMegapixels,
     deleteOriginals: options.deleteOriginals,
     allowTransparent: options.allowTransparent,
+    upscale: options.upscale,
     createdAt: new Date().toISOString(),
     createdBy: ctx.user?.email ?? null,
     retryOf: options.retryOf,
@@ -326,6 +356,8 @@ const startSchema = z.object({
   ]),
   deleteOriginals: z.boolean(),
   allowTransparent: z.boolean().default(false),
+  /** What the admin showed when the batch was confirmed, with its cost; the batch doesn't start if Settings changed since. */
+  expectedSettings: z.object({ upscaler: z.enum(UPSCALERS), targetMegapixels: targetSchema }).optional(),
 });
 const jobIdSchema = z.object({ jobId: z.string().min(1).max(64) });
 const resultsSchema = z.object({
@@ -335,11 +367,18 @@ const resultsSchema = z.object({
 });
 const itemSchema = z.object({ jobId: z.string().min(1).max(64), mediaId: mediaIdSchema });
 const recordFailureSchema = itemSchema.extend({ message: z.string().max(1000) });
-const upscaleOneSchema = z.object({ mediaId: mediaIdSchema, deleteOriginal: z.boolean(), allowTransparent: z.boolean().default(false) });
+/** A browser run sends what was confirmed with each image; runs opened before this use the current settings. */
+const fixedSettingsSchema = z.object({ targetMegapixels: targetSchema.optional(), upscale: upscaleChoiceSchema.optional() });
+const upscaleOneSchema = fixedSettingsSchema.extend({
+  mediaId: mediaIdSchema,
+  deleteOriginal: z.boolean(),
+  allowTransparent: z.boolean().default(false),
+});
+const matchingSchema = libraryFilterSchema.extend(fixedSettingsSchema.shape);
 
 /** Every image the library shows for this search and filter, up to MAX_BATCH_IMAGES. */
-async function listMatching(ctx: PluginContext, filter: LibraryFilter) {
-  const settings = await readSettings(ctx);
+async function listMatching(ctx: PluginContext, filter: LibraryFilter, fixed: z.infer<typeof fixedSettingsSchema> = {}) {
+  const settings = batchSettings(await readSettings(ctx), fixed);
   // Same rule as the library route: without a complete index, images look unused that aren't.
   if (USAGE_INDEX_FILTERS.has(filter.filter) && !(await isUsageIndexComplete())) return { items: [], total: 0, settings };
   const page = await listLibraryImages({
@@ -396,17 +435,18 @@ async function failedMediaIds(results: StorageCollection, jobId: string): Promis
 // calls the consumer-only routes through the runtime, which doesn't check permissions or set a user.
 export const batchRoutes: Record<string, PluginRoute> = {
   "library/matching": {
-    input: libraryFilterSchema,
+    input: matchingSchema,
     handler: async (ctx) => {
-      const { items, total } = await listMatching(ctx, libraryFilterSchema.parse(ctx.input));
+      const { targetMegapixels, upscale, ...filter } = matchingSchema.parse(ctx.input);
+      const { items, total } = await listMatching(ctx, filter, { targetMegapixels, upscale });
       return { items, total, truncated: total > items.length };
     },
   },
   "batch/upscale-one": {
     input: upscaleOneSchema,
     handler: async (ctx) => {
-      const { mediaId, deleteOriginal, allowTransparent } = upscaleOneSchema.parse(ctx.input);
-      return upscaleBatchItem(ctx, mediaId, { settings: await readSettings(ctx), deleteOriginal, allowTransparent });
+      const { mediaId, deleteOriginal, allowTransparent, ...fixed } = upscaleOneSchema.parse(ctx.input);
+      return upscaleBatchItem(ctx, mediaId, { settings: batchSettings(await readSettings(ctx), fixed), deleteOriginal, allowTransparent });
     },
   },
   "batch/jobs": {
@@ -428,26 +468,31 @@ export const batchRoutes: Record<string, PluginRoute> = {
   "batch/start": {
     input: startSchema,
     handler: async (ctx) => {
-      const { selection, deleteOriginals, allowTransparent } = startSchema.parse(ctx.input);
+      const { selection, deleteOriginals, allowTransparent, expectedSettings } = startSchema.parse(ctx.input);
+      const settings = await readSettings(ctx);
+      if (
+        expectedSettings &&
+        (expectedSettings.upscaler !== settings.upscaler || expectedSettings.targetMegapixels !== settings.targetMegapixels)
+      ) {
+        throw new PluginRouteError(
+          SETTINGS_CHANGED_CODE,
+          "The upscaler or target changed in Settings since this page loaded. Reload the page to see the new cost, then start again.",
+          409,
+        );
+      }
+      const fixed = { targetMegapixels: settings.targetMegapixels, upscale: upscaleChoice(settings) };
+      const options = { ...fixed, deleteOriginals, allowTransparent, retryOf: null };
       if ("mediaIds" in selection) {
-        const settings = await readSettings(ctx);
         const mediaIds = [...new Set(selection.mediaIds)];
-        const label = await pickedLabel(ctx, mediaIds);
-        return startJob(ctx, mediaIds, {
-          label,
-          targetMegapixels: settings.targetMegapixels,
-          deleteOriginals,
-          allowTransparent,
-          retryOf: null,
-        });
+        return startJob(ctx, mediaIds, { ...options, label: await pickedLabel(ctx, mediaIds) });
       }
       // The ids are listed now: upscaled images drop out of the candidate filter, which would shift any later paging.
-      const { items, settings } = await listMatching(ctx, selection.matching);
+      const { items } = await listMatching(ctx, selection.matching, fixed);
       const label = matchingLabel(selection.matching, items.length);
       return startJob(
         ctx,
         items.map(({ id }) => id),
-        { label, targetMegapixels: settings.targetMegapixels, deleteOriginals, allowTransparent, retryOf: null },
+        { ...options, label },
       );
     },
   },
@@ -507,6 +552,7 @@ export const batchRoutes: Record<string, PluginRoute> = {
       return startJob(ctx, mediaIds, {
         label,
         targetMegapixels: job.targetMegapixels,
+        upscale: job.upscale ?? upscaleChoice(await readSettings(ctx)),
         deleteOriginals: job.deleteOriginals,
         allowTransparent: job.allowTransparent,
         retryOf: jobId,
@@ -524,9 +570,8 @@ export const batchRoutes: Record<string, PluginRoute> = {
       const id = resultId(jobId, mediaId);
       // Cancelled or expired jobs, and duplicate deliveries, do nothing.
       if (!job || job.status === "cancelled" || (await results.exists(id))) return { ran: false };
-      const settings = { ...(await readSettings(ctx)), targetMegapixels: job.targetMegapixels };
       const result = await upscaleBatchItem(ctx, mediaId, {
-        settings,
+        settings: batchSettings(await readSettings(ctx), job),
         deleteOriginal: job.deleteOriginals,
         allowTransparent: job.allowTransparent,
       });

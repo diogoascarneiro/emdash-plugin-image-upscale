@@ -4,6 +4,7 @@ import { MAX_INPUT_BYTES, MAX_SCALE, MIN_SCALE, UPSCALER_INFO, type Upscaler } f
 // SQLite and D1 versions of the queries that use Postgres features. SQLite has no regex or row_to_json,
 // and D1 takes at most 5 parts in one UNION, 100 bound values per query and 50-byte LIKE or GLOB
 // patterns, so sets of ids are built by separate queries and passed back in as one JSON value.
+// D1 Free also allows only 50 queries per request, so scans are grouped and column lists looked up once.
 
 const FILE_LINK = "/api/media/file/";
 const ULID = /[0-9A-HJKMNP-TV-Z]{26}/g;
@@ -19,10 +20,70 @@ export function fileKey(storageKey: RawBuilder<unknown>): RawBuilder<unknown> {
   return sql`substr(${storageKey}, 1, 26)`;
 }
 
-/** Column names, or none when the table doesn't exist. D1 allows pragma_table_info for one named table. */
-export async function tableColumns(db: Kysely<unknown>, table: string): Promise<string[]> {
-  const { rows } = await sql<{ name: string }>`SELECT name FROM pragma_table_info(${sql.lit(table)})`.execute(db);
-  return rows.map((row) => row.name);
+const UNION_PARTS = 5;
+
+/** Runs `parts` as UNION ALL queries of at most 5 parts each, D1's limit, and returns every row. */
+export async function unionAll<Row>(db: Kysely<unknown>, parts: readonly RawBuilder<unknown>[]): Promise<Row[]> {
+  const rows: Row[] = [];
+  for (let start = 0; start < parts.length; start += UNION_PARTS) {
+    const query = sql.join(parts.slice(start, start + UNION_PARTS), sql` UNION ALL `);
+    rows.push(...(await sql<Row>`${query}`.execute(db)).rows);
+  }
+  return rows;
+}
+
+// shortcut: keyed by table name alone, so one isolate must serve one database; key by database if that changes.
+const columnsByTable = new Map<string, readonly string[]>();
+
+/**
+ * Column names of EmDash's own tables. They only change with a migration, which comes with a deploy and so a
+ * fresh isolate, so each is read once per isolate. D1 allows pragma_table_info for one named table per call.
+ */
+export async function systemTableColumns(db: Kysely<unknown>, tables: readonly string[]): Promise<Array<readonly string[]>> {
+  const missing = tables.filter((table) => !columnsByTable.has(table));
+  if (missing.length > 0) {
+    const rows = await unionAll<{ table_name: string; name: string }>(
+      db,
+      missing.map((table) => sql`SELECT ${sql.lit(table)} AS table_name, name FROM pragma_table_info(${sql.lit(table)})`),
+    );
+    for (const table of missing) {
+      const columns = rows.filter((row) => row.table_name === table).map((row) => row.name);
+      // A missing table would otherwise read as one nothing uses.
+      if (columns.length === 0) throw new Error(`Table ${table} not found`);
+      columnsByTable.set(table, columns);
+    }
+  }
+  return tables.map((table) => columnsByTable.get(table)!);
+}
+
+/** For tests that count queries from a cold isolate. */
+export function forgetSystemTableColumns(): void {
+  columnsByTable.clear();
+}
+
+/**
+ * A reference field bound to a relation keeps its values in another table and has no column. Same rule as
+ * EmDash's isStoragelessFieldRow, which it doesn't export; JSON it can't read counts as having a column.
+ */
+function hasColumn(field: { type: string; validation: string | null }): boolean {
+  if (field.type !== "reference" || !field.validation) return true;
+  try {
+    const validation: unknown = JSON.parse(field.validation);
+    const relation = typeof validation === "object" && validation !== null ? Reflect.get(validation, "relation") : undefined;
+    return !(typeof relation === "string" && relation.length > 0);
+  } catch {
+    return true;
+  }
+}
+
+/** Every content collection's field columns, in one query. Editors add fields at any time, so this isn't cached. */
+export async function contentColumns(db: Kysely<unknown>): Promise<Map<string, string[]>> {
+  const { rows } = await sql<{ collection: string; field: string; type: string; validation: string | null }>`
+    SELECT c.slug AS collection, f.slug AS field, f.type, f.validation
+    FROM _emdash_fields f JOIN _emdash_collections c ON c.id = f.collection_id`.execute(db);
+  const columns = new Map<string, string[]>();
+  for (const row of rows) if (hasColumn(row)) columns.set(row.collection, [...(columns.get(row.collection) ?? []), row.field]);
+  return columns;
 }
 
 /** Every column of `t` as one text, the stand-in for Postgres's row_to_json(t)::text. */
@@ -69,18 +130,40 @@ export function upscaleCandidateFilter({ targetMegapixels, upscaler }: { targetM
     AND NOT ${isArchivedOriginal(sql`filename`)}`;
 }
 
+export interface ContentTable {
+  table: string;
+  /** The field columns to read. */
+  columns: readonly string[];
+}
+
 /**
- * The file keys that entries of one content table matching `where` (on `t`), and their current drafts,
- * link to by URL. Walks each document from one "/api/media/file/" to the next, since there's no regex.
+ * The file keys that entries of content tables matching `where` (on `t`), and their current drafts, link to by URL.
+ * Walks each document from one "/api/media/file/" to the next, since there's no regex.
  */
-export async function linkedFileKeysIn(db: Kysely<unknown>, table: string, where: RawBuilder<unknown>): Promise<string[]> {
-  const columns = await tableColumns(db, table);
-  if (columns.length === 0) return [];
+export async function linkedFileKeysIn(
+  db: Kysely<unknown>,
+  tables: readonly ContentTable[],
+  where: RawBuilder<unknown>,
+): Promise<string[]> {
+  const keys = new Set<string>();
+  for (let start = 0; start < tables.length; start += UNION_PARTS) {
+    // Each entry's draft is read with it, so one collection is one part of D1's 5-part UNION.
+    const docs = sql.join(
+      tables.slice(start, start + UNION_PARTS).map(
+        ({ table, columns }) =>
+          sql`SELECT ${rowText(columns)} || ' ' || coalesce((SELECT r.data FROM revisions r WHERE r.id = t.draft_revision_id), '')
+              FROM ${sql.table(table)} t WHERE ${where}`,
+      ),
+      sql` UNION ALL `,
+    );
+    for (const { key } of await linkedKeysInDocs(db, docs)) keys.add(key);
+  }
+  return [...keys];
+}
+
+async function linkedKeysInDocs(db: Kysely<unknown>, docs: RawBuilder<unknown>): Promise<Array<{ key: string }>> {
   const { rows } = await sql<{ key: string }>`
-    WITH RECURSIVE docs(doc) AS (
-      SELECT ${rowText(columns)} FROM ${sql.table(table)} t WHERE ${where}
-      UNION ALL SELECT r.data FROM ${sql.table(table)} t JOIN revisions r ON r.id = t.draft_revision_id WHERE ${where}
-    ),
+    WITH RECURSIVE docs(doc) AS (${docs}),
     hits(rest) AS (
       SELECT substr(doc, instr(doc, ${FILE_LINK}) + ${FILE_LINK.length}) FROM docs WHERE instr(doc, ${FILE_LINK}) > 0
       UNION ALL
@@ -88,15 +171,22 @@ export async function linkedFileKeysIn(db: Kysely<unknown>, table: string, where
     )
     SELECT DISTINCT key FROM (SELECT substr(rest, 1, 26) AS key FROM hits)
     WHERE length(key) = 26 AND trim(key, ${ULID_CHARACTERS}) = ''`.execute(db);
-  return rows.map((row) => row.key);
+  return rows;
 }
 
-/** Every ULID in the rows of `table` matching `where` (on `t`): media ids, or the file keys storage keys start with. */
-export async function ulidsIn(db: Kysely<unknown>, table: string, where: RawBuilder<unknown>): Promise<string[]> {
-  const columns = await tableColumns(db, table);
-  if (columns.length === 0) return [];
+export type ScannedTable = readonly [table: string, where: RawBuilder<unknown>];
+
+/** Every ULID in the rows of `tables` matching their `where` (on `t`): media ids, or the file keys storage keys start with. */
+export async function ulidsIn(db: Kysely<unknown>, tables: readonly ScannedTable[]): Promise<string[]> {
+  const columns = await systemTableColumns(
+    db,
+    tables.map(([table]) => table),
+  );
+  const parts = tables.map(
+    ([table, where], index) => sql`SELECT ${rowText(columns[index]!)} AS doc FROM ${sql.table(table)} t WHERE ${where}`,
+  );
   // shortcut: reads these rows into the Worker and binds their ULIDs as one JSON value, which D1 caps at about 2 MB
   // (~60k ULIDs); fine for settings-sized tables, filter in SQL if one grows large.
-  const { rows } = await sql<{ doc: string }>`SELECT ${rowText(columns)} AS doc FROM ${sql.table(table)} t WHERE ${where}`.execute(db);
+  const rows = await unionAll<{ doc: string }>(db, parts);
   return [...new Set(rows.flatMap((row) => row.doc.match(ULID) ?? []))];
 }

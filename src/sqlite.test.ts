@@ -1,9 +1,12 @@
 import type { PluginContext } from "emdash";
 import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
+import { SchemaRegistry } from "emdash";
+import { crc32, deflateSync } from "node:zlib";
 import { Kysely, sql, type CompiledQuery } from "kysely";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, isArchivedOriginal, MAX_TARGET_MEGAPIXELS, planUpscale, UpscaleError, UPSCALERS } from "./plan";
+import { routes } from "./routes";
 import {
   countLibraryImages,
   findEntryInfo,
@@ -13,18 +16,51 @@ import {
   listLibraryImages,
   upscaleMedia,
 } from "./upscale";
-import { baseName, isArchivedOriginal as sqlIsArchivedOriginal, linkedFileKeysIn, ulidsIn } from "./sqlite";
+import {
+  baseName,
+  forgetSystemTableColumns,
+  isArchivedOriginal as sqlIsArchivedOriginal,
+  linkedFileKeysIn,
+  systemTableColumns,
+  ulidsIn,
+} from "./sqlite";
 
 // The same queries as on Postgres, run against a real SQLite database built by EmDash's own migrations.
 
 const { requestContext } = vi.hoisted(() => ({ requestContext: { db: undefined as unknown } }));
 
-vi.mock("emdash", () => ({
-  CacheNamespace: {},
+vi.mock("emdash", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("emdash")>()),
   getRequestContext: () => requestContext,
   invalidateObjectCache: vi.fn(),
 }));
 vi.mock("./cloudflare-images", () => ({ upscaleWithCloudflareImages: vi.fn(async () => new ArrayBuffer(8)) }));
+
+/** A 1×1 RGBA PNG whose pixel has this alpha. */
+function onePixelPng(alpha: number): Uint8Array {
+  const chunk = (type: string, data: Uint8Array) => {
+    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1, 0);
+  header.writeUInt32BE(1, 4);
+  header.set([8, 6, 0, 0, 0], 8);
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", header),
+      chunk("IDAT", deflateSync(Buffer.from([0, 200, 100, 50, alpha]))),
+      chunk("IEND", new Uint8Array()),
+    ]),
+  );
+}
+
+const POSTS = [{ table: "ec_posts", columns: ["title", "content"] }];
 
 /** A media id or file key: a 26-character ULID. */
 const ulid = (n: number) => `01KWAAAAAAAAAAAAAAAAAAAA${String(n).padStart(2, "0")}`;
@@ -47,14 +83,19 @@ async function openDb() {
     log: (event) => void queries.push(event.query),
   });
   await runMigrations(db as Parameters<typeof runMigrations>[0]);
-  await sql`CREATE TABLE ec_posts (id TEXT PRIMARY KEY, slug TEXT, title TEXT, content TEXT, draft_revision_id TEXT, locale TEXT, translation_group TEXT)`.execute(
-    db,
-  );
-  await sql`CREATE TABLE ec_pages (id TEXT PRIMARY KEY, slug TEXT, body TEXT, draft_revision_id TEXT, locale TEXT, translation_group TEXT)`.execute(
-    db,
-  );
-  for (const slug of ["posts", "pages"])
-    await sql`INSERT INTO _emdash_collections (id, slug, label) VALUES (${slug}, ${slug}, ${slug})`.execute(db);
+  // Content collections the way a site gets them, so their fields are in EmDash's field table.
+  const schema = new SchemaRegistry(db as ConstructorParameters<typeof SchemaRegistry>[0]);
+  await schema.createCollection({ slug: "posts", label: "Posts", labelSingular: "Post" });
+  await schema.createField("posts", { slug: "title", label: "Title", type: "string" });
+  await schema.createField("posts", { slug: "content", label: "Content", type: "portableText" });
+  await schema.createCollection({ slug: "pages", label: "Pages", labelSingular: "Page" });
+  await schema.createField("pages", { slug: "body", label: "Body", type: "portableText" });
+  // A reference field bound to a relation: EmDash stores its values elsewhere, so ec_posts has no column for it.
+  await sql`INSERT INTO _emdash_fields (id, collection_id, slug, label, type, column_type, validation)
+    SELECT 'related', id, 'related', 'Related', 'reference', 'TEXT', ${JSON.stringify({ relation: "related-posts" })}
+    FROM _emdash_collections WHERE slug = 'posts'`.execute(db);
+  // Fixtures add drafts in any order and some point at missing revisions.
+  await sql`PRAGMA foreign_keys = OFF`.execute(db);
   requestContext.db = db;
   queries.length = 0;
   return { db, queries };
@@ -162,8 +203,19 @@ describe("library queries on SQLite", () => {
 
   it("reads entry info by id", async () => {
     expect(await findEntryInfo([{ collection: "posts", id: "p1" }])).toEqual([
-      { collection: "posts", id: "p1", locale: null, translationGroup: null, slug: "linking-post" },
+      { collection: "posts", id: "p1", locale: "en", translationGroup: null, slug: "linking-post" },
     ]);
+  });
+
+  it("binds the list of used ULIDs once per query, since D1 caps one value at about 2 MB", async () => {
+    const start = queries.length;
+    await list({ usage: "unused", search: "image" });
+    const scoped = queries.slice(start).filter((query) => query.sql.includes("used_ulids"));
+    expect(scoped.length).toBe(2); // the page and its count
+    for (const query of scoped) {
+      const lists = query.parameters.filter((value) => typeof value === "string" && value.includes(G));
+      expect(lists, query.sql).toHaveLength(1);
+    }
   });
 
   it("stays within D1's limits: 5 parts in a UNION, 100 bound values, 50-byte LIKE and GLOB patterns", () => {
@@ -236,19 +288,22 @@ describe("copies on SQLite", () => {
 });
 
 describe("upscaleMedia swapping files in place on SQLite", () => {
-  const original = { id: ulid(10), filename: "photo.jpg", mimeType: "image/jpeg", width: 640, height: 480, size: 1000 };
+  const jpeg = { id: ulid(10), filename: "photo.jpg", mimeType: "image/jpeg", width: 640, height: 480, size: 1000 };
+  const original = jpeg;
   const uploadedId = ulid(11);
 
-  async function setup(changeOriginalDuringUpscale = false) {
-    const { db } = await openDb();
+  async function setup(changeOriginalDuringUpscale = false, original = jpeg) {
+    const { db, queries } = await openDb();
     await addMedia(db, original);
     const plan = planUpscale(original, DEFAULT_SETTINGS.targetMegapixels, DEFAULT_SETTINGS.upscaler);
+    const transparentMarks = new Map<string, unknown>();
     if (!plan.upscale) throw new Error("expected an upscale plan");
     const ctx = {
       url: (path: string) => `https://blog.example.com${path}`,
       media: {
         get: vi.fn(async (id: string) => (id === original.id ? original : { id, width: plan.outputWidth, height: plan.outputHeight })),
-        readBytes: vi.fn(),
+        // One see-through pixel.
+        readBytes: vi.fn(async () => ({ bytes: onePixelPng(0) })),
         upload: vi.fn(async () => {
           await addMedia(db, {
             id: uploadedId,
@@ -262,7 +317,14 @@ describe("upscaleMedia swapping files in place on SQLite", () => {
         }),
         delete: vi.fn(async () => true),
       },
-      storage: { upscaled_copies: { put: vi.fn(), query: vi.fn(async () => ({ items: [] })) } },
+      storage: {
+        upscaled_copies: { put: vi.fn(), query: vi.fn(async () => ({ items: [] })) },
+        transparent_images: {
+          get: vi.fn(async (id: string) => transparentMarks.get(id) ?? null),
+          put: vi.fn(async (id: string, value: unknown) => void transparentMarks.set(id, value)),
+          delete: vi.fn(async (id: string) => transparentMarks.delete(id)),
+        },
+      },
       log: { info: vi.fn(), warn: vi.fn() },
     } as unknown as PluginContext;
     const rows = async () =>
@@ -271,7 +333,7 @@ describe("upscaleMedia swapping files in place on SQLite", () => {
           db,
         )
       ).rows;
-    return { ctx, rows };
+    return { ctx, db, rows, queries, transparentMarks };
   }
 
   it("swaps the files of both rows in one statement, without a transaction", async () => {
@@ -281,6 +343,58 @@ describe("upscaleMedia swapping files in place on SQLite", () => {
       { id: original.id, storage_key: `${uploadedId}.webp`, filename: "photo-upscaled.webp" },
       { id: uploadedId, storage_key: `${original.id}.jpeg`, filename: "photo (original).jpg" },
     ]);
+  });
+
+  it("moves the transparency mark to the archived original, which now has the transparent file", async () => {
+    const png = { ...jpeg, filename: "logo.png", mimeType: "image/png" };
+    const { ctx, transparentMarks } = await setup(false, png);
+    const result = await upscaleMedia(ctx, png.id, { deleteOriginal: false, settings: DEFAULT_SETTINGS, allowTransparent: true });
+    expect(result).toMatchObject({ mode: "replace", mediaId: png.id, originalMediaId: uploadedId });
+    expect([...transparentMarks.keys()]).toEqual([uploadedId]);
+  });
+
+  it("keeps the mark where it is for an opaque PNG, and for a new copy, where the original keeps its file", async () => {
+    const png = { ...jpeg, filename: "logo.png", mimeType: "image/png" };
+    const opaque = await setup(false, png);
+    vi.mocked(opaque.ctx.media!.readBytes!).mockResolvedValue({ bytes: onePixelPng(255) } as never);
+    expect((await upscaleMedia(opaque.ctx, png.id, { deleteOriginal: false, settings: DEFAULT_SETTINGS })).mode).toBe("replace");
+    expect(opaque.transparentMarks.size).toBe(0);
+
+    const used = await setup(false, png);
+    await sql`INSERT INTO ec_posts (id, slug, content) VALUES ('p1', 'p1', ${`/api/media/file/${png.id}.png`})`.execute(used.db);
+    const result = await upscaleMedia(used.ctx, png.id, { deleteOriginal: false, settings: DEFAULT_SETTINGS, allowTransparent: true });
+    expect(result.mode).toBe("new");
+    // Marked as transparent where it was found, and not moved off the original that still has the file.
+    expect([...used.transparentMarks.keys()]).toEqual([png.id]);
+  });
+
+  it("only warns when the transparency mark can't be moved, and still finishes the upscale", async () => {
+    const png = { ...jpeg, filename: "logo.png", mimeType: "image/png" };
+    const { ctx, rows, transparentMarks } = await setup(false, png);
+    const put = vi.mocked(ctx.storage.transparent_images!.put);
+    const store = put.getMockImplementation()!;
+    put.mockImplementation((async (id: string, value: unknown) => {
+      if (id === uploadedId) throw new Error("storage down");
+      return store(id, value as never);
+    }) as never);
+    const result = await upscaleMedia(ctx, png.id, { deleteOriginal: false, settings: DEFAULT_SETTINGS, allowTransparent: true });
+    expect(result).toMatchObject({ mode: "replace", mediaId: png.id, originalMediaId: uploadedId });
+    expect(ctx.log.warn).toHaveBeenCalledWith("image_upscale_move_transparent_failed", {
+      from: png.id,
+      to: uploadedId,
+      error: "storage down",
+    });
+    expect((await rows()).find((row) => row.id === png.id)?.storage_key).toBe(`${uploadedId}.webp`);
+    expect([...transparentMarks.keys()]).toEqual([png.id]);
+  });
+
+  it("stays within the query budget for one upscale that deletes its original, as a queue item does", async () => {
+    const { ctx, queries } = await setup();
+    forgetSystemTableColumns();
+    queries.length = 0;
+    expect((await upscaleMedia(ctx, original.id, { deleteOriginal: true, settings: DEFAULT_SETTINGS })).originalDeleted).toBe(true);
+    // Two usage checks (before the upscale and before the delete), the swap, and the test's own upload insert.
+    expect(queries.length).toBeLessThanOrEqual(25);
   });
 
   it("changes neither row when the original changed during the upscale", async () => {
@@ -362,7 +476,7 @@ describe("link and ULID scans on SQLite", () => {
         "ends with a link to /api/media/file/01KW",
       ].join(" "),
     );
-    expect((await linkedFileKeysIn(db, "ec_posts", sql`TRUE`)).sort()).toEqual([key(1), key(2), key(3), key(4)]);
+    expect((await linkedFileKeysIn(db, POSTS, sql`TRUE`)).sort()).toEqual([key(1), key(2), key(3), key(4)]);
   });
 
   it("reads links from entries without a draft revision, and from drafts", async () => {
@@ -373,14 +487,108 @@ describe("link and ULID scans on SQLite", () => {
       db,
     );
     await addPost(db, "dangling", "nothing", "gone");
-    expect((await linkedFileKeysIn(db, "ec_posts", sql`TRUE`)).sort()).toEqual([key(1), key(2)]);
-    expect(await linkedFileKeysIn(db, "ec_posts", sql`t.id = 'dangling'`)).toEqual([]);
+    expect((await linkedFileKeysIn(db, POSTS, sql`TRUE`)).sort()).toEqual([key(1), key(2)]);
+    expect(await linkedFileKeysIn(db, POSTS, sql`t.id = 'dangling'`)).toEqual([]);
   });
 
-  it("finds nothing in a table that doesn't exist", async () => {
+  it("fails for a table that doesn't exist, instead of reading it as using nothing", async () => {
     const { db } = await openDb();
-    expect(await ulidsIn(db, "ec_missing", sql`TRUE`)).toEqual([]);
-    expect(await linkedFileKeysIn(db, "ec_missing", sql`TRUE`)).toEqual([]);
+    await expect(ulidsIn(db, [["missing_table", sql`TRUE`]])).rejects.toThrow("Table missing_table not found");
+  });
+});
+
+describe("scans across more than five collections on SQLite", () => {
+  const EXTRA = ["c3", "c4", "c5", "c6", "c7", "c8"];
+  const ALL = ["posts", "pages", ...EXTRA];
+  const field = (slug: string) => (slug === "posts" ? "content" : "body");
+  const link = (key: string) => `see /api/media/file/${key}.jpeg`;
+
+  async function eightCollections() {
+    const { db, queries } = await openDb();
+    const schema = new SchemaRegistry(db as ConstructorParameters<typeof SchemaRegistry>[0]);
+    for (const slug of EXTRA) {
+      await schema.createCollection({ slug, label: slug, labelSingular: slug });
+      await schema.createField(slug, { slug: "body", label: "Body", type: "portableText" });
+    }
+    queries.length = 0;
+    return { db, queries };
+  }
+
+  /** An entry whose published text is `published` and whose draft, when given, is a revision with `draft`. */
+  async function addEntry(db: Kysely<unknown>, slug: string, id: string, published: string, draft?: string) {
+    const revisionId = draft === undefined ? null : `r-${slug}-${id}`;
+    if (revisionId)
+      await sql`INSERT INTO revisions (id, collection, entry_id, data) VALUES (${revisionId}, ${slug}, ${id}, ${JSON.stringify({ [field(slug)]: draft })})`.execute(
+        db,
+      );
+    await sql`INSERT INTO ${sql.table(`ec_${slug}`)} (id, slug, ${sql.ref(field(slug))}, draft_revision_id) VALUES (${id}, ${id}, ${published}, ${revisionId})`.execute(
+      db,
+    );
+  }
+
+  it("counts a draft-only link in every collection as used, in two queries for eight collections", async () => {
+    const { db, queries } = await eightCollections();
+    for (const [index, slug] of ALL.entries()) await addEntry(db, slug, `e-${slug}`, "nothing", link(ulid(index + 1)));
+    expect((await findLinkedFileKeys()).sort()).toEqual(ALL.map((_, index) => ulid(index + 1)));
+    expect(queries.filter((query) => query.sql.includes("WITH RECURSIVE docs"))).toHaveLength(2);
+  });
+
+  it("reads both the published link and the draft link of one entry, and a key linked twice once", async () => {
+    const { db } = await eightCollections();
+    await addEntry(db, "c8", "both", link(ulid(1)), link(ulid(2)));
+    await addEntry(db, "c7", "same", link(ulid(1)), link(ulid(1)));
+    expect((await findLinkedFileKeys()).sort()).toEqual([ulid(1), ulid(2)]);
+    const tables = ALL.map((slug) => ({ table: `ec_${slug}`, columns: [field(slug)] }));
+    expect(await linkedFileKeysIn(db, tables, sql`t.id = 'both'`).then((keys) => keys.sort())).toEqual([ulid(1), ulid(2)]);
+    expect(await linkedFileKeysIn(db, tables, sql`t.id = 'nothing'`)).toEqual([]);
+    expect(await linkedFileKeysIn(db, [], sql`TRUE`)).toEqual([]);
+  });
+
+  it("finds entries in every collection, each limited on its own", async () => {
+    const { db, queries } = await eightCollections();
+    const media = ulid(1);
+    await addMedia(db, { id: media, filename: "a.jpg", width: 800, height: 600 });
+    for (const slug of ALL) {
+      await addEntry(db, slug, `${slug}-1`, link(media));
+      await addEntry(db, slug, `${slug}-2`, "nothing", link(media));
+      await addEntry(db, slug, `${slug}-3`, link(media));
+    }
+    queries.length = 0;
+    const { entries } = await findMediaUsage(media, { entriesPerCollection: 2 });
+    expect(entries.filter((entry) => entry.collection === "c8")).toHaveLength(2);
+    for (const slug of ALL) expect(entries.filter((entry) => entry.collection === slug)).toHaveLength(2);
+    expect(entries).toHaveLength(ALL.length * 2);
+    // Eight collections are two queries of at most five, not one per collection.
+    expect(queries.filter((query) => query.sql.includes('FROM "ec_'))).toHaveLength(2);
+
+    const draftOnly = ulid(2);
+    await addMedia(db, { id: draftOnly, filename: "b.jpg", width: 800, height: 600 });
+    await addEntry(db, "c6", "late", "nothing", link(draftOnly));
+    expect((await findMediaUsage(draftOnly)).entries).toEqual([{ collection: "c6", id: "late", title: null }]);
+  });
+});
+
+describe("EmDash table columns on SQLite", () => {
+  const TABLES = ["media", "revisions", "_emdash_seo", "_emdash_bylines", "_emdash_sections", "_emdash_widgets"];
+
+  it("reads them once per isolate, five tables to a query", async () => {
+    const { db, queries } = await openDb();
+    forgetSystemTableColumns();
+    const first = await systemTableColumns(db, TABLES);
+    expect(first.every((columns) => columns.length > 0)).toBe(true);
+    expect(first[0]).toContain("storage_key");
+    expect(queries.filter((query) => query.sql.includes("pragma_table_info"))).toHaveLength(2);
+    queries.length = 0;
+    expect(await systemTableColumns(db, TABLES.slice(0, 3))).toEqual(first.slice(0, 3));
+    expect(queries).toHaveLength(0);
+  });
+
+  it("throws for a table that doesn't exist, and doesn't remember it", async () => {
+    const { db } = await openDb();
+    forgetSystemTableColumns();
+    await expect(systemTableColumns(db, ["media", "missing_table"])).rejects.toThrow("Table missing_table not found");
+    await expect(systemTableColumns(db, ["missing_table"])).rejects.toThrow("Table missing_table not found");
+    await expect(systemTableColumns(db, ["media"])).resolves.toHaveLength(1);
   });
 });
 
@@ -421,5 +629,76 @@ describe("unlinked copies on SQLite", () => {
     await addMedia(db, { id: "o2", filename: "beach.png", mimeType: "image/png", width: 800, height: 600, createdAt: "2026-02-01" });
     await addMedia(db, { id: "c2", filename: "beach-upscaled.webp", ...webp, createdAt: "2026-02-01" });
     expect(await findUnlinkedCopies()).toEqual([{ originalId: "o2", copyId: "c2" }]);
+  });
+});
+
+describe("database queries per request on SQLite", () => {
+  // D1 Free allows 50 queries per Worker invocation, EmDash's own (session, settings, media API) included,
+  // so the plugin keeps to half of that.
+  const PLUGIN_QUERY_BUDGET = 25;
+
+  async function siteWithCompleteUsageIndex() {
+    const { db, queries } = await openDb();
+    // Collections and tables a real site has more of: each one costs a query in some scans.
+    const schema = new SchemaRegistry(db as ConstructorParameters<typeof SchemaRegistry>[0]);
+    for (const slug of ["news", "events", "docs", "faq", "jobs"]) {
+      await schema.createCollection({ slug, label: slug, labelSingular: slug });
+      await schema.createField(slug, { slug: "body", label: "Body", type: "portableText" });
+    }
+    for (const slug of ["posts", "pages", "news", "events", "docs", "faq", "jobs"])
+      await sql`INSERT INTO _emdash_media_usage_index_status (adapter_id, scope_type, scope_key, status, schema_version)
+        VALUES ('content-media', 'collection', ${slug}, 'complete', 2)
+        ON CONFLICT (adapter_id, scope_type, scope_key) DO UPDATE SET status = 'complete', schema_version = 2, reconciliation_required = 0`.execute(
+        db,
+      );
+    await addMedia(db, { id: ulid(1), filename: "a.jpg", width: 800, height: 600 });
+    await addMedia(db, { id: ulid(2), filename: "b.jpg", width: 800, height: 600 });
+    // In the 7th collection, past the first query's five.
+    await sql`INSERT INTO ec_jobs (id, slug, body) VALUES ('j1', 'hiring', ${`see /_emdash/api/media/file/${ulid(1)}.jpeg`})`.execute(db);
+    queries.length = 0;
+    return { db, queries };
+  }
+
+  const context = (input: unknown) =>
+    ({
+      input,
+      settings: { get: vi.fn(async () => null) },
+      kv: { get: vi.fn(async () => null) },
+      log: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
+    }) as unknown as Parameters<(typeof routes)["usage"]["handler"]>[0];
+
+  it("stays within budget for the Cleanup counts, a usage-filtered library page and an image's usage", async () => {
+    const { queries } = await siteWithCompleteUsageIndex();
+    // Each is measured as the first request in a fresh isolate, before EmDash's table columns are cached.
+    const cold = forgetSystemTableColumns;
+    const counted = async (run: () => Promise<unknown>) => {
+      cold();
+      queries.length = 0;
+      await run();
+      return queries.length;
+    };
+    let summaryResult: unknown;
+    const summary = await counted(async () => {
+      summaryResult = await routes["cleanup/summary"]!.handler(context({}));
+    });
+    expect(summaryResult).toMatchObject({ counts: { unused: 1 } });
+    let unused: unknown;
+    const library = await counted(async () => {
+      unused = await routes.library!.handler(context({ filter: "unused", search: ".jpg", sort: "newest" }));
+    });
+    expect((unused as { items: Array<{ id: string }> }).items.map((item) => item.id)).toEqual([ulid(2)]);
+    // Search, a collection and a usage filter at once: the most scans one library page makes.
+    const busiestLibrary = await counted(() =>
+      routes.library!.handler(context({ filter: "used-with-copy", collection: "jobs", search: "hiring", sort: "newest" })),
+    );
+    expect(busiestLibrary).toBeLessThanOrEqual(PLUGIN_QUERY_BUDGET);
+    const usage = await counted(() => routes.usage!.handler(context({ mediaId: ulid(1), includeContent: true })));
+    expect({ summary, library, usage }).toEqual({
+      summary: expect.any(Number),
+      library: expect.any(Number),
+      usage: expect.any(Number),
+    });
+    console.log({ summary, library, usage });
+    for (const count of [summary, library, usage]) expect(count).toBeLessThanOrEqual(PLUGIN_QUERY_BUDGET);
   });
 });

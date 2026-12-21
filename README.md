@@ -79,7 +79,8 @@ out.
 - **Images with transparent areas.** Upscaling will probably fill them in with black or a solid colour. Topaz Gigapixel
   High Fidelity 3 did best in testing, and even its results may not be perfect.
 
-Prices were measured at a 2 MP target. The batch confirm shows an estimate before a batch starts.
+Prices were measured at a 2 MP target. The batch confirm shows an estimate before a batch starts. A batch keeps the
+upscaler, output format and target it was confirmed with, even if Settings change while it runs.
 
 **Cloudflare Images** downloads each image from its public URL, so `/_emdash/api/media/file/*` must not sit behind
 Cloudflare Access or similar, and the image must be served from the same zone. The plugin shows a warning when it can't
@@ -161,6 +162,9 @@ Batch jobs on the server and automatic upscaling use a queue bound as `IMAGE_UPS
 
 Without the queue, upscaling one image and batches in the browser still work, and the server option is hidden. Don't
 turn on automatic upscaling without it: each upload then logs a `QUEUE_UNAVAILABLE` error instead of upscaling.
+
+On D1's Free plan, set `"max_batch_size": 1`. D1 Free allows 50 queries per request, and each queued image takes about
+20 of them for its usage checks and the media swap, so four at once would run out.
 
 Uploading or promoting a Worker version doesn't attach a queue consumer. If you deploy that way (for example for
 previews), add it once with `wrangler queues consumer add`.

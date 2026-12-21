@@ -1,5 +1,5 @@
 import type { PluginContext, StorageCollection } from "emdash";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { COPIES_COLLECTION, findCopies, forgetMedia, recordCopies, recordCopy } from "./copies";
 
 type Row = Record<string, unknown>;
@@ -51,6 +51,13 @@ describe("copies", () => {
     rows.set("bad", { originalId: "orig", copyId: 5 });
     await recordCopy(ctx, "orig", "good");
     expect((await findCopies(ctx, "orig")).map(({ copyId }) => copyId)).toEqual(["good"]);
+  });
+
+  it("forgets whether a deleted image was transparent", async () => {
+    const { ctx } = fakeCopies();
+    const marks = { delete: vi.fn(async () => true) };
+    await forgetMedia({ ...ctx, storage: { ...ctx.storage, transparent_images: marks } } as unknown as typeof ctx, "orig");
+    expect(marks.delete).toHaveBeenCalledWith("orig");
   });
 
   it("forgets a deleted copy's own row", async () => {

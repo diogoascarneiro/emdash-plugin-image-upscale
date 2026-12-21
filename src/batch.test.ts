@@ -546,6 +546,120 @@ describe("batch/clear", () => {
   });
 });
 
+describe("settings fixed when a batch is confirmed", () => {
+  /** Changes what Settings return, as saving the Settings page does. */
+  function saveSettings(ctx: PluginContext, values: Row) {
+    vi.mocked(ctx.settings.get).mockImplementation(async (key: string) => (values[key] ?? null) as never);
+  }
+  const recraft = { upscaler: "recraft-crisp", outputFormat: "png", enhanceDetails: false, aiGateway: "gw" };
+
+  it("upscales a queued job's images, and its retry's, with the upscaler and target it started with", async () => {
+    const { call, consume, ctx, jobs } = setup({ m1: png("m1"), m2: png("m2") });
+    vi.mocked(upscaleMedia).mockRejectedValueOnce(new Error("boom")).mockResolvedValue(upscaled);
+    saveSettings(ctx, { ...recraft, targetMegapixels: 3 });
+    const job = await call("batch/start", {
+      selection: { mediaIds: ["m1"] },
+      deleteOriginals: false,
+      expectedSettings: { upscaler: "recraft-crisp", targetMegapixels: 3 },
+    });
+    expect(job).toMatchObject({ targetMegapixels: 3, upscale: recraft });
+
+    saveSettings(ctx, { upscaler: "topaz-standard-2", targetMegapixels: 1 });
+    await consume("batch/item", { jobId: job.id, mediaId: "m1" });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]?.settings).toMatchObject({ ...recraft, targetMegapixels: 3 });
+
+    await call("batch/jobs");
+    const retry = await call("batch/retry", { jobId: job.id });
+    expect(retry).toMatchObject({ targetMegapixels: 3, upscale: recraft });
+    await consume("batch/item", { jobId: retry.id, mediaId: "m1" });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]?.settings).toMatchObject({ ...recraft, targetMegapixels: 3 });
+
+    // A job stored before the snapshot existed follows the current settings, as it did then.
+    const { upscale: _omitted, ...older } = (await jobs.get(job.id)) as Row;
+    await jobs.put("old-job", { ...older, status: "running" });
+    await consume("batch/item", { jobId: "old-job", mediaId: "m2" });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]?.settings).toMatchObject({ upscaler: "topaz-standard-2", targetMegapixels: 3 });
+  });
+
+  it("refuses to start, queueing nothing, when the upscaler or target changed since the admin showed the cost", async () => {
+    const { call, ctx, jobs } = setup({});
+    saveSettings(ctx, { upscaler: "topaz-high-fidelity-3", targetMegapixels: 2 });
+    for (const expectedSettings of [
+      { upscaler: "recraft-crisp", targetMegapixels: 2 },
+      { upscaler: "topaz-high-fidelity-3", targetMegapixels: 4 },
+    ]) {
+      await expect(
+        call("batch/start", { selection: { mediaIds: ["m1"] }, deleteOriginals: false, expectedSettings }),
+      ).rejects.toMatchObject({
+        code: "SETTINGS_CHANGED",
+        status: 409,
+      });
+    }
+    expect(sendBatch).not.toHaveBeenCalled();
+    expect(await jobs.count()).toBe(0);
+  });
+
+  it("upscales a browser run's images, and lists its matching images, with what the run was confirmed with", async () => {
+    vi.mocked(listLibraryImages).mockResolvedValue({ items: [], total: 0 } as never);
+    vi.mocked(upscaleMedia).mockResolvedValue(upscaled);
+    const { call, ctx } = setup({ m1: png("m1") });
+    saveSettings(ctx, { upscaler: "topaz-standard-2", targetMegapixels: 1 });
+
+    await call("batch/upscale-one", { mediaId: "m1", deleteOriginal: false, targetMegapixels: 3, upscale: recraft });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]?.settings).toMatchObject({ ...recraft, targetMegapixels: 3 });
+    await call("library/matching", { filter: "candidates", targetMegapixels: 3, upscale: recraft });
+    expect(vi.mocked(listLibraryImages).mock.lastCall?.[0]).toMatchObject({
+      candidatesFor: { upscaler: "recraft-crisp", targetMegapixels: 3 },
+    });
+
+    // Runs opened before the snapshot existed send neither.
+    await call("batch/upscale-one", { mediaId: "m1", deleteOriginal: false });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]?.settings).toMatchObject({ upscaler: "topaz-standard-2", targetMegapixels: 1 });
+  });
+
+  it("starts without expectedSettings, as an MCP client does, and fixes the current settings", async () => {
+    const { call, consume, ctx } = setup({ m1: png("m1") });
+    vi.mocked(upscaleMedia).mockResolvedValue(upscaled);
+    saveSettings(ctx, { ...recraft, targetMegapixels: 3 });
+    const job = await call("batch/start", { selection: { mediaIds: ["m1"] }, deleteOriginals: false });
+    expect(job).toMatchObject({ targetMegapixels: 3, upscale: recraft });
+    saveSettings(ctx, { upscaler: "topaz-standard-2", targetMegapixels: 1 });
+    await consume("batch/item", { jobId: job.id, mediaId: "m1" });
+    expect(vi.mocked(upscaleMedia).mock.lastCall?.[2]?.settings).toMatchObject({ ...recraft, targetMegapixels: 3 });
+  });
+
+  it("lists a 'matching' batch with the settings it fixes, not stale ones", async () => {
+    vi.mocked(listLibraryImages).mockResolvedValue({ items: [{ id: "m1" }], total: 1 } as never);
+    const { call, ctx } = setup({});
+    saveSettings(ctx, { ...recraft, targetMegapixels: 3 });
+    const job = await call("batch/start", { selection: { matching: { filter: "candidates" } }, deleteOriginals: false });
+    expect(vi.mocked(listLibraryImages).mock.lastCall?.[0]).toMatchObject({
+      candidatesFor: { upscaler: "recraft-crisp", targetMegapixels: 3 },
+    });
+    expect(job).toMatchObject({ total: 1, targetMegapixels: 3, upscale: recraft });
+  });
+
+  it.each([
+    ["an unknown upscaler", { ...recraft, upscaler: "nope" }],
+    ["an unknown output format", { ...recraft, outputFormat: "gif" }],
+    ["a missing field", { upscaler: "recraft-crisp", outputFormat: "png", enhanceDetails: false }],
+    ["a gateway id that isn't one", { ...recraft, aiGateway: "not a gateway!" }],
+    ["a flag that isn't a boolean", { ...recraft, enhanceDetails: "yes" }],
+  ])("rejects %s in a browser run's upscale, and upscales nothing", async (_name, upscale) => {
+    const { call } = setup({ m1: png("m1") });
+    await expect(call("batch/upscale-one", { mediaId: "m1", deleteOriginal: false, upscale })).rejects.toThrow();
+    await expect(call("library/matching", { filter: "candidates", upscale })).rejects.toThrow();
+    expect(upscaleMedia).not.toHaveBeenCalled();
+    expect(listLibraryImages).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1.5, 100000, "3"])("rejects a browser run's target of %j", async (targetMegapixels) => {
+    const { call } = setup({ m1: png("m1") });
+    await expect(call("batch/upscale-one", { mediaId: "m1", deleteOriginal: false, targetMegapixels })).rejects.toThrow();
+    expect(upscaleMedia).not.toHaveBeenCalled();
+  });
+});
+
 describe("batch/retry", () => {
   it("queues only the failed media ids, with retryOf and the original job's options", async () => {
     const { call, consume } = setup({ m1: png("m1"), m2: png("m2"), m3: png("m3") });
