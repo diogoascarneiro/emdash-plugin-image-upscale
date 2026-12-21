@@ -67,6 +67,24 @@ describe("planUpscale", () => {
     expect(planUpscale(image, 2, "pruna")).toEqual({ upscale: false, reason });
   });
 
+  it("plans Recraft at 4×, capped at 4096 px per side, matching what it returned in tests", () => {
+    const wire = planUpscale(png(1640, 714), 2, "recraft-crisp");
+    expect(wire).toMatchObject({ upscale: true, outputWidth: 4096, outputHeight: 1783 });
+    expect(planUpscale(png(852, 714), 2, "recraft-crisp")).toMatchObject({ upscale: true, outputWidth: 3408, outputHeight: 2856 });
+    expect(wire.upscale && isExpectedOutput({ width: 1640, height: 714 }, wire, { width: 4096, height: 1783 })).toBe(true);
+    // The target still decides which images are upscaled.
+    expect(planUpscale(png(2400, 1350), 2, "recraft-crisp")).toEqual({ upscale: false, reason: "already-at-target" });
+    expect(planUpscale(png(3800, 400), 2, "recraft-crisp")).toEqual({ upscale: false, reason: "gain-too-small" });
+  });
+
+  it("gives Topaz exact sizes up to 4000 px per side, and no WebP originals", () => {
+    expect(planUpscale(png(2000, 200), 2, "topaz-standard-2")).toMatchObject({ upscale: true, outputWidth: 4000, outputHeight: 400 });
+    expect(planUpscale(png(800, 450), 2, "topaz-high-fidelity-3")).toMatchObject({ upscale: true, outputWidth: 1886, outputHeight: 1061 });
+    const webp = { mimeType: "image/webp", width: 800, height: 450 };
+    expect(planUpscale(webp, 2, "topaz-standard-2")).toEqual({ upscale: false, reason: "unsupported-type" });
+    expect(planUpscale(webp, 2, "recraft-crisp")).toMatchObject({ upscale: true });
+  });
+
   it("never requests more than the 4 MP maximum", () => {
     expect(planUpscale(png(800, 450), 16, "pruna")).toMatchObject({ targetMegapixels: 4 });
   });
@@ -103,6 +121,7 @@ describe("filenames", () => {
   it("adds -upscaled and swaps the extension for the output format", () => {
     expect(outputFilename("photo 1.png", "webp")).toBe("photo 1-upscaled.webp");
     expect(outputFilename("no-extension", "png")).toBe("no-extension-upscaled.png");
+    expect(outputFilename("photo.png", "jpeg")).toBe("photo-upscaled.jpg");
   });
 
   it("marks the archived original", () => {
@@ -138,6 +157,24 @@ describe("effectiveOutputFormat", () => {
   it("forces WebP for Cloudflare Images, which can't return PNG", () => {
     expect(effectiveOutputFormat({ upscaler: "cloudflare-images", outputFormat: "png" })).toBe("webp");
     expect(effectiveOutputFormat({ upscaler: "pruna", outputFormat: "png" })).toBe("png");
+  });
+
+  it("falls back to the upscaler's default when it can't save the chosen format", () => {
+    expect(effectiveOutputFormat({ upscaler: "topaz-standard-2", outputFormat: "webp" })).toBe("png");
+    expect(effectiveOutputFormat({ upscaler: "topaz-standard-2", outputFormat: "jpeg" })).toBe("jpeg");
+    expect(effectiveOutputFormat({ upscaler: "pruna", outputFormat: "jpeg" })).toBe("webp");
+    expect(effectiveOutputFormat({ upscaler: "recraft-crisp", outputFormat: "png" })).toBe("png");
+  });
+
+  it("keeps every known upscaler and JPEG when reading settings, and defaults anything else", () => {
+    expect(resolveSettings({ upscaler: "topaz-high-fidelity-3", outputFormat: "jpeg" })).toMatchObject({
+      upscaler: "topaz-high-fidelity-3",
+      outputFormat: "jpeg",
+    });
+    expect(resolveSettings({ upscaler: "topaz", outputFormat: "gif" })).toMatchObject({
+      upscaler: "cloudflare-images",
+      outputFormat: "webp",
+    });
   });
 });
 

@@ -1,7 +1,7 @@
 import type { PluginContext, RouteContext, StorageCollection } from "emdash";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { batchRoutes, libraryFilterOptions, requireQueueConsumer, type QueueMessage } from "./batch";
-import { CLEANUP_FILTERS, LIBRARY_FILTERS, UpscaleError } from "./plan";
+import { CLEANUP_FILTERS, LIBRARY_FILTERS, SKIP_REASON_LABELS, UpscaleError } from "./plan";
 import { isUsageIndexComplete, listLibraryImages, TransparentImageError, UpscaledCopyExistsError, upscaleMedia } from "./upscale";
 
 const fakeEnv: Record<string, unknown> = {};
@@ -284,7 +284,7 @@ describe("batch/item", () => {
     expect(upscaleMedia).not.toHaveBeenCalled();
     expect((await results.query({ where: { jobId } })).items[0]?.data).toMatchObject({
       outcome: "skipped",
-      message: "Only PNG, JPEG and WebP images can be upscaled.",
+      message: SKIP_REASON_LABELS["unsupported-type"],
     });
   });
 

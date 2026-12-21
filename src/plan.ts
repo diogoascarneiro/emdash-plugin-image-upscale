@@ -1,6 +1,71 @@
 export type UpscaleMode = "replace" | "new";
-export type OutputFormat = "webp" | "png";
-export type Upscaler = "cloudflare-images" | "pruna";
+export type OutputFormat = "webp" | "png" | "jpeg";
+export const UPSCALERS = ["cloudflare-images", "pruna", "recraft-crisp", "topaz-standard-2", "topaz-high-fidelity-3"] as const;
+export type Upscaler = (typeof UPSCALERS)[number];
+/** The upscalers that run on Workers AI, through the AI binding and an AI Gateway. */
+export type ModelUpscaler = Exclude<Upscaler, "cloudflare-images">;
+
+export interface UpscalerInfo {
+  label: string;
+  /** Output formats it can save, the default first. */
+  formats: readonly OutputFormat[];
+  inputTypes: ReadonlySet<string>;
+  maxOutputSide: number;
+  /**
+   * "whole-megapixels": the target is rounded down to whole megapixels (Pruna's input).
+   * "exact": takes exact pixel sizes. "fixed": always MAX_SCALE×, ignoring the target (Recraft).
+   */
+  sizing: "whole-megapixels" | "exact" | "fixed";
+  /** Rough USD per image through AI Gateway, measured at 2 MP; null when not billed per image there. */
+  costPerImage: number | null;
+}
+
+// Cloudflare Images won't encode a WebP past 2560 px per side and quietly returns JPEG instead (not in its docs).
+export const CLOUDFLARE_WEBP_MAX_SIDE = 2560;
+// /_image rejects transforms above 4000px and falls back to the full original.
+export const MAX_OUTPUT_SIDE = 4000;
+// Recraft's own cap; it can't be asked for less, so its widest images pass /_image's 4000 px.
+const RECRAFT_MAX_SIDE = 4096;
+const ANY_INPUT = new Set(["image/png", "image/jpeg", "image/webp"]);
+const TOPAZ = {
+  formats: ["png", "jpeg"],
+  inputTypes: new Set(["image/png", "image/jpeg"]),
+  maxOutputSide: MAX_OUTPUT_SIDE,
+  sizing: "exact",
+} as const;
+
+export const UPSCALER_INFO: Record<Upscaler, UpscalerInfo> = {
+  "cloudflare-images": {
+    label: "Cloudflare Images",
+    formats: ["webp"],
+    inputTypes: ANY_INPUT,
+    maxOutputSide: CLOUDFLARE_WEBP_MAX_SIDE,
+    sizing: "exact",
+    costPerImage: null,
+  },
+  pruna: {
+    label: "Pruna",
+    formats: ["webp", "png"],
+    inputTypes: ANY_INPUT,
+    maxOutputSide: MAX_OUTPUT_SIDE,
+    sizing: "whole-megapixels",
+    costPerImage: 0.005,
+  },
+  "recraft-crisp": {
+    label: "Recraft Crisp",
+    formats: ["webp", "png"],
+    inputTypes: ANY_INPUT,
+    maxOutputSide: RECRAFT_MAX_SIDE,
+    sizing: "fixed",
+    costPerImage: 0.004,
+  },
+  "topaz-standard-2": { label: "Topaz Gigapixel Standard 2", ...TOPAZ, costPerImage: 0.12 },
+  "topaz-high-fidelity-3": { label: "Topaz Gigapixel High Fidelity 3", ...TOPAZ, costPerImage: 0.12 },
+};
+
+export function isUpscaler(value: unknown): value is Upscaler {
+  return typeof value === "string" && (UPSCALERS as readonly string[]).includes(value);
+}
 
 export interface UpscaleSettings {
   autoUpscale: boolean;
@@ -9,7 +74,7 @@ export interface UpscaleSettings {
   outputFormat: OutputFormat;
   autoDeleteOriginal: boolean;
   enhanceDetails: boolean;
-  /** The AI Gateway Pruna requests go through; "default" is created on first use. */
+  /** The AI Gateway Workers AI requests go through; "default" is created on first use. */
   aiGateway: string;
   /** How many images a batch upscales at once, in the browser and on the server queue. */
   imagesAtATime: number;
@@ -52,14 +117,6 @@ export const USAGE_INDEX_FILTERS: ReadonlySet<LibraryFilterName> = new Set(["unu
 export const MAX_TARGET_MEGAPIXELS = 4;
 export const MAX_SCALE = 4;
 export const MIN_SCALE = 1.25;
-// /_image rejects transforms above 4000px and falls back to the full original.
-export const MAX_OUTPUT_SIDE = 4000;
-// Cloudflare Images won't encode a WebP past 2560 px per side and quietly returns JPEG instead (not in its docs).
-export const CLOUDFLARE_WEBP_MAX_SIDE = 2560;
-
-export function maxOutputSide(upscaler: Upscaler): number {
-  return upscaler === "cloudflare-images" ? CLOUDFLARE_WEBP_MAX_SIDE : MAX_OUTPUT_SIDE;
-}
 // Inputs are under 4 MP, so 10 MiB covers them; the base64 request body roughly triples memory use.
 export const MAX_INPUT_BYTES = 10 * 1024 * 1024;
 // A 4000px-per-side PNG stays well under this; anything larger is not an image we asked for.
@@ -68,12 +125,12 @@ export const MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 export const UPSCALE_TIMEOUT_MS = 90_000;
 
 const PIXELS_PER_MEGAPIXEL = 1_000_000;
-const SUPPORTED_INPUT_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
-
 export const OUTPUT_MIME_TYPES: Record<OutputFormat, string> = {
   webp: "image/webp",
   png: "image/png",
+  jpeg: "image/jpeg",
 };
+const OUTPUT_EXTENSIONS: Record<OutputFormat, string> = { webp: "webp", png: "png", jpeg: "jpg" };
 
 export interface UpscaleCandidate {
   mimeType: string;
@@ -92,7 +149,7 @@ export type UpscalePlan =
   | { upscale: true; targetMegapixels: number; scale: number; outputWidth: number; outputHeight: number };
 
 export const SKIP_REASON_LABELS: Record<SkipReason, string> = {
-  "unsupported-type": "Only PNG, JPEG and WebP images can be upscaled.",
+  "unsupported-type": "Only PNG, JPEG and WebP images can be upscaled, and Topaz can't read WebP.",
   "missing-dimensions": "The image has no stored dimensions.",
   "too-large-file": "The file is larger than 10 MB.",
   "has-transparency": "The image has transparent areas, which AI upscaling turns black.",
@@ -102,12 +159,14 @@ export const SKIP_REASON_LABELS: Record<SkipReason, string> = {
 };
 
 /**
- * Picks the largest whole-megapixel target (the model only accepts integers) that stays
- * within the settings target, MAX_SCALE and MAX_OUTPUT_SIDE, assuming aspect ratio is kept.
+ * Picks the largest target within the settings target, MAX_SCALE and the upscaler's side limit,
+ * assuming aspect ratio is kept: whole megapixels for Pruna, which only accepts integers, and
+ * always MAX_SCALE× for Recraft, which can't be given a size.
  */
 // Keep upscaleCandidateFilter in upscale.ts in sync: it repeats these checks in SQL for the library filter.
 export function planUpscale(image: UpscaleCandidate, settingsTargetMegapixels: number, upscaler: Upscaler): UpscalePlan {
-  if (!SUPPORTED_INPUT_TYPES.has(image.mimeType)) return { upscale: false, reason: "unsupported-type" };
+  const info = UPSCALER_INFO[upscaler];
+  if (!info.inputTypes.has(image.mimeType)) return { upscale: false, reason: "unsupported-type" };
   const { width, height } = image;
   if (!width || !height) return { upscale: false, reason: "missing-dimensions" };
   if (image.size && image.size > MAX_INPUT_BYTES) return { upscale: false, reason: "too-large-file" };
@@ -118,13 +177,15 @@ export function planUpscale(image: UpscaleCandidate, settingsTargetMegapixels: n
   if (inputPixels >= requestedMegapixels * PIXELS_PER_MEGAPIXEL) return { upscale: false, reason: "already-at-target" };
 
   const maxMegapixelsByScale = (inputPixels * MAX_SCALE ** 2) / PIXELS_PER_MEGAPIXEL;
-  const maxMegapixelsBySide = (inputPixels * (maxOutputSide(upscaler) / Math.max(width, height)) ** 2) / PIXELS_PER_MEGAPIXEL;
+  const maxMegapixelsBySide = (inputPixels * (info.maxOutputSide / Math.max(width, height)) ** 2) / PIXELS_PER_MEGAPIXEL;
   const wholeMegapixels = Math.floor(Math.min(requestedMegapixels, maxMegapixelsByScale));
-  // Cloudflare Images takes exact pixel sizes, so a wide image goes right up to the side limit instead of rounding down.
+  // Exact-size upscalers take a wide image right up to the side limit instead of rounding down.
   const targetMegapixels =
-    upscaler === "cloudflare-images" && maxMegapixelsBySide < wholeMegapixels
-      ? maxMegapixelsBySide
-      : Math.floor(Math.min(wholeMegapixels, maxMegapixelsBySide));
+    info.sizing === "fixed"
+      ? Math.min(maxMegapixelsByScale, maxMegapixelsBySide)
+      : info.sizing === "exact" && maxMegapixelsBySide < wholeMegapixels
+        ? maxMegapixelsBySide
+        : Math.floor(Math.min(wholeMegapixels, maxMegapixelsBySide));
   if (targetMegapixels < 1) return { upscale: false, reason: "too-small" };
 
   const scale = Math.sqrt((targetMegapixels * PIXELS_PER_MEGAPIXEL) / inputPixels);
@@ -175,9 +236,12 @@ export function resolveSettings(raw: Partial<Record<keyof UpscaleSettings, unkno
   const targetMegapixels = Number(raw.targetMegapixels);
   return {
     autoUpscale: typeof raw.autoUpscale === "boolean" ? raw.autoUpscale : DEFAULT_SETTINGS.autoUpscale,
-    upscaler: raw.upscaler === "pruna" ? "pruna" : DEFAULT_SETTINGS.upscaler,
+    upscaler: isUpscaler(raw.upscaler) ? raw.upscaler : DEFAULT_SETTINGS.upscaler,
     targetMegapixels: raw.targetMegapixels == null ? DEFAULT_SETTINGS.targetMegapixels : clampTargetMegapixels(targetMegapixels),
-    outputFormat: raw.outputFormat === "png" || raw.outputFormat === "webp" ? raw.outputFormat : DEFAULT_SETTINGS.outputFormat,
+    outputFormat:
+      raw.outputFormat === "png" || raw.outputFormat === "webp" || raw.outputFormat === "jpeg"
+        ? raw.outputFormat
+        : DEFAULT_SETTINGS.outputFormat,
     autoDeleteOriginal: typeof raw.autoDeleteOriginal === "boolean" ? raw.autoDeleteOriginal : DEFAULT_SETTINGS.autoDeleteOriginal,
     enhanceDetails: typeof raw.enhanceDetails === "boolean" ? raw.enhanceDetails : DEFAULT_SETTINGS.enhanceDetails,
     aiGateway: typeof raw.aiGateway === "string" && AI_GATEWAY_ID_PATTERN.test(raw.aiGateway) ? raw.aiGateway : DEFAULT_SETTINGS.aiGateway,
@@ -185,15 +249,16 @@ export function resolveSettings(raw: Partial<Record<keyof UpscaleSettings, unkno
   };
 }
 
-/** Cloudflare Images' AI upscale can't return PNG. */
+/** The saved format, or the upscaler's default when it can't save that one (Cloudflare Images only saves WebP). */
 export function effectiveOutputFormat(settings: Pick<UpscaleSettings, "upscaler" | "outputFormat">): OutputFormat {
-  return settings.upscaler === "cloudflare-images" ? "webp" : settings.outputFormat;
+  const { formats } = UPSCALER_INFO[settings.upscaler];
+  return formats.includes(settings.outputFormat) ? settings.outputFormat : formats[0]!;
 }
 
 export function outputFilename(originalFilename: string, format: OutputFormat): string {
   const dotIndex = originalFilename.lastIndexOf(".");
   const basename = dotIndex > 0 ? originalFilename.slice(0, dotIndex) : originalFilename;
-  return `${basename}-upscaled.${format}`;
+  return `${basename}-upscaled.${OUTPUT_EXTENSIONS[format]}`;
 }
 
 export function archivedOriginalFilename(originalFilename: string): string {

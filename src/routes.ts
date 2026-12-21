@@ -8,6 +8,7 @@ import {
   MAX_IMAGES_AT_A_TIME,
   MAX_TARGET_MEGAPIXELS,
   publicErrorMessage,
+  UPSCALERS,
   USAGE_INDEX_FILTERS,
 } from "./plan";
 import { recordCopies } from "./copies";
@@ -89,9 +90,9 @@ const mcpBatchStartSchema = z
 
 const settingsSchema = z.object({
   autoUpscale: z.boolean(),
-  upscaler: z.enum(["cloudflare-images", "pruna"]),
+  upscaler: z.enum(UPSCALERS),
   targetMegapixels: targetSchema,
-  outputFormat: z.enum(["webp", "png"]),
+  outputFormat: z.enum(["webp", "png", "jpeg"]),
   autoDeleteOriginal: z.boolean(),
   enhanceDetails: z.boolean(),
   aiGateway: z.string().regex(AI_GATEWAY_ID_PATTERN),
@@ -109,7 +110,8 @@ export const routes: Record<string, PluginRoute> = {
     input: settingsSchema,
     handler: async (ctx) => {
       const values = settingsSchema.parse(ctx.input);
-      if (values.upscaler === "pruna" && !(await hasAiBinding())) throw new PluginRouteError("NO_AI_BINDING", AI_BINDING_MISSING, 400);
+      if (values.upscaler !== "cloudflare-images" && !(await hasAiBinding()))
+        throw new PluginRouteError("NO_AI_BINDING", AI_BINDING_MISSING, 400);
       await Promise.all(Object.entries(values).map(([key, value]) => ctx.settings.set(key, value)));
       return readSettings(ctx);
     },

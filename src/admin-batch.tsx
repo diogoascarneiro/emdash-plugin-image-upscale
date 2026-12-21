@@ -37,7 +37,7 @@ import {
   type BatchImage,
   type BrowserRunPlan,
 } from "./batch-run";
-import { MAX_BATCH_IMAGES, type UpscaleSettings } from "./plan";
+import { MAX_BATCH_IMAGES, UPSCALER_INFO, type UpscaleSettings } from "./plan";
 import { runWithConcurrency } from "./pool";
 
 const JOBS_POLL_MS = 5000;
@@ -228,6 +228,10 @@ function useReplace() {
 
 type Runner = "browser" | "queue";
 
+function estimatedCost(dollars: number): string {
+  return dollars < 0.01 ? "under $0.01" : `about $${dollars.toFixed(2)}`;
+}
+
 interface BatchBarProps {
   selection: Map<string, string>;
   /** Set when "all matching" is chosen instead of picked images. */
@@ -248,6 +252,7 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
   const count = matching ? Math.min(matching.total, MAX_BATCH_IMAGES) : selection.size;
   const label = matching ? `All ${count} matching images` : `${plural(count, "selected image")}`;
   const queued = runner === "queue" && queueEnabled;
+  const { costPerImage } = UPSCALER_INFO[settings.upscaler];
 
   const openConfirm = () => {
     setRunner("browser");
@@ -325,6 +330,12 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
             <li>Images used in content get a new, upscaled copy, and the original is kept.</li>
             <li>Images that can't be upscaled, or already have an upscaled copy, are skipped.</li>
             {matching && matching.total > MAX_BATCH_IMAGES && <li>A batch takes at most {MAX_BATCH_IMAGES} images.</li>}
+            {costPerImage !== null && (
+              <li>
+                {`Estimated cost: ${estimatedCost(count * costPerImage)} with ${UPSCALER_INFO[settings.upscaler].label} through AI Gateway, `}
+                {`at about $${costPerImage} per image (measured at 2 MP). Larger images may cost more; skipped images cost nothing.`}
+              </li>
+            )}
           </Dialog.Description>
           <div className="mt-5 grid gap-4">
             {queueEnabled ? (

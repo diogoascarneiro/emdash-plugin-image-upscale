@@ -10,7 +10,7 @@ import {
   effectiveOutputFormat,
   isExpectedOutput,
   MAX_INPUT_BYTES,
-  maxOutputSide,
+  UPSCALER_INFO,
   MAX_ASPECT_DRIFT,
   MAX_SCALE,
   MIN_OUTPUT_AREA_RATIO,
@@ -20,6 +20,7 @@ import {
   planUpscale,
   SKIP_REASON_LABELS,
   UpscaleError,
+  type ModelUpscaler,
   type Upscaler,
   type UpscaleMode,
   type UpscaleSettings,
@@ -37,7 +38,8 @@ function isKysely(value: unknown): value is Kysely<unknown> {
   return typeof value === "object" && value !== null && "executeQuery" in value && typeof value.executeQuery === "function";
 }
 
-export const AI_BINDING_MISSING = 'Pruna needs the Workers AI binding: add "ai": { "binding": "AI" } to the wrangler config.';
+export const AI_BINDING_MISSING =
+  'This upscaler runs on Workers AI and needs its binding: add "ai": { "binding": "AI" } to the wrangler config.';
 
 async function readAiBinding(): Promise<unknown> {
   const { env } = await import("cloudflare:workers");
@@ -160,10 +162,15 @@ const LIBRARY_ORDER: Record<LibrarySort, RawBuilder<unknown>> = {
 function upscaleCandidateFilter({ targetMegapixels, upscaler }: { targetMegapixels: number; upscaler: Upscaler }): RawBuilder<unknown> {
   const pixels = sql`(width::float8 * height)`;
   const wholeMegapixels = sql`floor(least(${targetMegapixels}::float8, ${pixels} * ${MAX_SCALE ** 2} / 1000000))`;
-  const bySide = sql`(${pixels} * power(${maxOutputSide(upscaler)}::float8 / NULLIF(greatest(width, height), 0), 2) / 1000000)`;
+  const info = UPSCALER_INFO[upscaler];
+  const bySide = sql`(${pixels} * power(${info.maxOutputSide}::float8 / NULLIF(greatest(width, height), 0), 2) / 1000000)`;
   const reachableMegapixels =
-    upscaler === "cloudflare-images" ? sql`least(${wholeMegapixels}, ${bySide})` : sql`floor(least(${wholeMegapixels}, ${bySide}))`;
-  return sql`AND mime_type IN ('image/png', 'image/jpeg', 'image/webp') AND width > 0 AND height > 0
+    info.sizing === "fixed"
+      ? sql`least(${pixels} * ${MAX_SCALE ** 2} / 1000000, ${bySide})`
+      : info.sizing === "exact"
+        ? sql`least(${wholeMegapixels}, ${bySide})`
+        : sql`floor(least(${wholeMegapixels}, ${bySide}))`;
+  return sql`AND mime_type = ANY(${[...info.inputTypes]}::text[]) AND width > 0 AND height > 0
     AND (size IS NULL OR size <= ${MAX_INPUT_BYTES})
     AND ${pixels} < ${targetMegapixels * 1_000_000}
     AND ${reachableMegapixels} >= 1
@@ -609,7 +616,7 @@ export async function findUnlinkedCopies(): Promise<Array<{ originalId: string; 
     ),
     candidates AS (
       SELECT n.id AS original_id, c.id AS copy_id FROM m c JOIN named_originals n ON c.base = n.base || '-upscaled'
-      WHERE c.mime_type IN ('image/webp', 'image/png')
+      WHERE c.mime_type IN ('image/webp', 'image/png', 'image/jpeg')
       UNION
       SELECT n.id, c.id FROM m c JOIN non_webp_originals n ON c.base = n.base WHERE c.mime_type = 'image/webp'
     )
@@ -707,18 +714,21 @@ export interface UpscaleResult {
   usage: MediaUsage;
 }
 
-async function runPrunaUpscale(
+async function runModelUpscale(
   media: MediaWriteAccess,
   mediaId: string,
-  targetMegapixels: number,
+  upscaler: ModelUpscaler,
+  plan: { targetMegapixels: number; outputWidth: number },
   settings: UpscaleSettings,
 ): Promise<ArrayBuffer> {
   const original = await media.readBytes(mediaId, { maxBytes: MAX_INPUT_BYTES });
   return runUpscaleModel(await getAi(), {
+    upscaler,
     bytes: original.bytes,
     mimeType: original.mimeType,
-    targetMegapixels,
-    outputFormat: settings.outputFormat,
+    targetMegapixels: plan.targetMegapixels,
+    outputWidth: plan.outputWidth,
+    outputFormat: effectiveOutputFormat(settings),
     enhanceDetails: settings.enhanceDetails,
     gateway: settings.aiGateway,
   });
@@ -758,14 +768,15 @@ export async function upscaleMedia(ctx: PluginContext, mediaId: string, options:
   const db = getDb();
   const originalKey = await getStorageKey(db, mediaId);
   if (!originalKey) throw new UpscaleError(`Media item not found: ${mediaId}`);
+  const { upscaler } = options.settings;
   const upscaled =
-    options.settings.upscaler === "cloudflare-images"
+    upscaler === "cloudflare-images"
       ? await upscaleWithCloudflareImages({
           sourceUrl: ctx.url(mediaFileUrl(originalKey)),
           width: plan.outputWidth,
           height: plan.outputHeight,
         })
-      : await runPrunaUpscale(media, mediaId, plan.targetMegapixels, options.settings);
+      : await runModelUpscale(media, mediaId, upscaler, plan, options.settings);
 
   const uploaded = await media.upload(copyName, OUTPUT_MIME_TYPES[format], upscaled);
 

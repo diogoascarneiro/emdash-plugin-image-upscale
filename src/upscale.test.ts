@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { PluginContext } from "emdash";
 import { forgetMedia } from "./copies";
 import { runUpscaleModel } from "./model";
-import { DEFAULT_SETTINGS, planUpscale, publicErrorMessage, UpscaleError } from "./plan";
+import { DEFAULT_SETTINGS, planUpscale, publicErrorMessage, UpscaleError, type Upscaler } from "./plan";
 import { hasTransparency } from "./transparency";
 import { env as workersEnv } from "cloudflare:workers";
 import {
@@ -586,7 +586,80 @@ describe("upscaleMedia with Pruna", () => {
     delete env.AI;
     const error = await upscaleMedia(setup(), "M1", { deleteOriginal: false, settings: pruna }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(UpscaleError);
-    expect(publicErrorMessage(error)).toContain("Pruna needs the Workers AI binding");
+    expect(publicErrorMessage(error)).toContain("needs its binding");
+  });
+});
+
+describe("upscaleMedia with a Workers AI model upscaler", () => {
+  const original = { id: "M1", filename: "photo.jpg", mimeType: "image/jpeg", width: 640, height: 480, size: 1000 };
+
+  it.each([
+    ["topaz-standard-2", "webp", "png", "image/png", "photo-upscaled.png"],
+    ["topaz-high-fidelity-3", "jpeg", "jpeg", "image/jpeg", "photo-upscaled.jpg"],
+    ["recraft-crisp", "webp", "webp", "image/webp", "photo-upscaled.webp"],
+  ] as const)("runs %s with saved %s as %s and uploads %s", async (upscaler, saved, sent, mimeType, filename) => {
+    const { db } = fakeDb(
+      (statement) => (statement.includes("FROM media WHERE id") ? [{ storage_key: "M1.jpg" }] : []),
+      (statement) => (statement.trimStart().startsWith("UPDATE media") ? 2 : undefined),
+    );
+    requestContext.db = db;
+    env.AI = { run: vi.fn() };
+    const settings = { ...DEFAULT_SETTINGS, upscaler, outputFormat: saved };
+    const plan = planUpscale(original, settings.targetMegapixels, upscaler);
+    if (!plan.upscale) throw new Error("expected an upscale plan");
+    const upload = vi.fn(async () => ({ mediaId: "U1", storageKey: "U1.x" }));
+    const ctx = {
+      media: {
+        get: vi.fn(async (id: string) =>
+          id === "M1" ? original : { id: "U1", filename, mimeType, width: plan.outputWidth, height: plan.outputHeight },
+        ),
+        readBytes: vi.fn(async () => ({ bytes: new Uint8Array(8), mimeType: "image/jpeg" })),
+        upload,
+        delete: vi.fn(),
+      },
+      storage: {},
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as PluginContext;
+    vi.mocked(runUpscaleModel).mockResolvedValueOnce(new ArrayBuffer(8));
+
+    await upscaleMedia(ctx, "M1", { deleteOriginal: false, settings });
+
+    expect(runUpscaleModel).toHaveBeenLastCalledWith(
+      env.AI,
+      expect.objectContaining({ upscaler, outputWidth: plan.outputWidth, outputFormat: sent }),
+    );
+    expect(upload).toHaveBeenCalledWith(filename, mimeType, expect.any(ArrayBuffer));
+  });
+});
+
+describe("listLibraryImages candidate filter per upscaler", () => {
+  const filterFor = async (upscaler: Upscaler) => {
+    const { db, statements, parameters } = fakeDb((statement) => (statement.includes("COUNT(*)") ? [{ total: 0 }] : []));
+    requestContext.db = db;
+    await listLibraryImages({ page: 1, perPage: 25, candidatesFor: { targetMegapixels: 2, upscaler } });
+    const index = statements.findIndex((statement) => statement.includes("ORDER BY"));
+    return { statement: statements[index]!, params: parameters[index]! };
+  };
+
+  it("leaves WebP out of Topaz's input types", async () => {
+    const { statement, params } = await filterFor("topaz-standard-2");
+    expect(statement).toContain("mime_type = ANY($");
+    expect(params).toContainEqual(["image/png", "image/jpeg"]);
+  });
+
+  it("offers PNG, JPEG and WebP to Pruna and Recraft", async () => {
+    for (const upscaler of ["pruna", "recraft-crisp"] as const) {
+      expect((await filterFor(upscaler)).params).toContainEqual(["image/png", "image/jpeg", "image/webp"]);
+    }
+  });
+
+  it("sizes Recraft at a fixed 4× with no floor or target cap, and Pruna to whole megapixels", async () => {
+    const recraft = (await filterFor("recraft-crisp")).statement;
+    expect(recraft).not.toContain("floor(");
+    expect(recraft).not.toContain("least($");
+    const pruna = (await filterFor("pruna")).statement;
+    expect(pruna).toContain("floor(");
+    expect((await filterFor("topaz-standard-2")).statement).toContain("floor(");
   });
 });
 

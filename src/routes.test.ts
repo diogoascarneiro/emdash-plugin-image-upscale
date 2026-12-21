@@ -170,11 +170,23 @@ describe("image upscale routes", () => {
     expect(await routes["settings/save"].handler(request)).toEqual(values);
   });
 
-  it("refuses Pruna when the site has no AI binding", async () => {
+  it("saves the Topaz upscaler with JPEG output", async () => {
+    vi.mocked(hasAiBinding).mockResolvedValue(true);
+    const values = { ...DEFAULT_SETTINGS, upscaler: "topaz-standard-2", outputFormat: "jpeg" };
+    expect(await routes["settings/save"].handler(routeContext(values))).toMatchObject({
+      upscaler: "topaz-standard-2",
+      outputFormat: "jpeg",
+    });
+    expect(routes["settings/save"].input?.safeParse({ ...values, upscaler: "topaz" }).success).toBe(false);
+  });
+
+  it("refuses every Workers AI upscaler when the site has no AI binding", async () => {
     vi.mocked(hasAiBinding).mockResolvedValue(false);
-    const request = routeContext({ ...DEFAULT_SETTINGS, upscaler: "pruna" });
-    await expect(routes["settings/save"].handler(request)).rejects.toThrow(/Workers AI binding/);
-    expect(request.settings.set).not.toHaveBeenCalled();
+    for (const upscaler of ["pruna", "recraft-crisp", "topaz-standard-2", "topaz-high-fidelity-3"]) {
+      const request = routeContext({ ...DEFAULT_SETTINGS, upscaler });
+      await expect(routes["settings/save"].handler(request)).rejects.toThrow(/Workers AI binding/);
+      expect(request.settings.set).not.toHaveBeenCalled();
+    }
   });
 
   it("reports whether the AI binding is there", async () => {

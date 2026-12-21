@@ -1,8 +1,8 @@
 # emdash-plugin-image-upscale
 
 A native [EmDash](https://docs.emdashcms.com/) plugin that makes small media-library images sharper with AI upscaling
-(Cloudflare Images, or the Pruna model on Workers AI), swaps the upscaled copies into posts, and cleans up originals
-nothing uses.
+(Cloudflare Images, or a Pruna, Recraft or Topaz model on Workers AI), swaps the upscaled copies into posts, and cleans
+up originals nothing uses.
 
 ## What it does
 
@@ -38,26 +38,37 @@ nothing uses.
   (`npx emdash media repair-usage`).
 - React in the Astro config (`@astrojs/react`). The admin UI's components (Kumo and Phosphor icons) come with the
   package, at the versions EmDash's admin uses.
-- One of the two upscalers below.
+- One of the upscalers below.
 
 ## Upscalers
 
-Pick one on the plugin's Settings page. Cloudflare Images is the default, and Pruna is opt-in: a site needs no `AI`
-binding, gateway or credits unless someone picks it. On a site without the `AI` binding, Pruna is greyed out.
+Pick one on the plugin's Settings page. Cloudflare Images is the default, and the Workers AI models are opt-in: a site
+needs no `AI` binding, gateway or credits unless someone picks one. On a site without the `AI` binding, they're greyed
+out.
 
-|                                              | Cloudflare Images                                                                         | Pruna (`pruna/p-image-upscale`)                                                                           |
+|                                              | Cloudflare Images                                                                         | Workers AI models (below)                                                                                 |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | Runs through                                 | `fetch()` with `cf.image.upscale: "generate"`                                             | The Workers AI binding, through an AI Gateway                                                             |
 | Needs                                        | Image Transformations on for the site's zone, and media files reachable from the internet | An `AI` binding and AI Gateway credits                                                                    |
-| Output                                       | WebP, up to 2560 px per side                                                              | WebP or PNG, with an optional "enhance fine details" pass                                                 |
+| Output                                       | WebP, up to 2560 px per side                                                              | Depends on the model (below)                                                                              |
 | Local dev and sites behind Cloudflare Access | Don't work (see below)                                                                    | Work: the plugin sends the image bytes (local dev needs `wrangler login`; it uses your account's credits) |
 | Cost                                         | One Images transformation per upscale (5,000 a month free, then billed per 1,000)         | Billed per image through AI Gateway credits                                                               |
+
+| Workers AI model                                                                                                | Output                                                                         | About, per image |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ---------------- |
+| [Pruna](https://developers.cloudflare.com/ai/models/pruna/p-image-upscale/)                                     | WebP or PNG, to the target, up to 4000 px. Optional "enhance fine details"     | $0.005           |
+| [Recraft Crisp](https://developers.cloudflare.com/ai/models/recraft-ai/recraft-crisp-upscale/)                  | Lossless WebP or PNG, always 4×, up to 4096 px per side; the target only picks | $0.004           |
+| [Topaz Gigapixel Standard 2](https://developers.cloudflare.com/ai/models/topaz/gigapixel-standard-2/)           | PNG or JPEG, to the target, up to 4000 px. Can't read WebP originals           | $0.12            |
+| [Topaz Gigapixel High Fidelity 3](https://developers.cloudflare.com/ai/models/topaz/gigapixel-high-fidelity-3/) | PNG or JPEG, like Standard 2. Tuned for photos, and the slowest                | $0.12            |
+
+Prices were measured at a 2 MP target. The batch confirm shows an estimate before a batch starts. Every upscaler skips
+images with transparent areas: none of the models kept transparency reliably in testing.
 
 **Cloudflare Images** downloads each image from its public URL, so `/_emdash/api/media/file/*` must not sit behind
 Cloudflare Access or similar, and the image must be served from the same zone. The plugin shows a warning when it can't
 fetch an image without credentials.
 
-**Pruna** is a third-party model, billed through AI Gateway
+**The Workers AI models** are third-party models, billed through AI Gateway
 [unified billing](https://developers.cloudflare.com/ai-gateway/features/unified-billing/). Set the gateway in Settings
 (`default` unless you change it; AI Gateway creates a gateway named `default` on the first request). The gateway needs
 authentication on and Workers AI billing set to **Unified billing**, and the account needs AI Gateway credits. The
@@ -108,7 +119,7 @@ Batch jobs on the server and automatic upscaling use a queue bound as `IMAGE_UPS
   // The Worker file from step 3; the queue() handler only runs from your own entry.
   "main": "./src/worker.ts",
   "compatibility_flags": ["nodejs_compat"],
-  // Only for the Pruna upscaler.
+  // Only for the Workers AI upscalers (Pruna, Recraft, Topaz).
   "ai": { "binding": "AI" },
   // One consumer at a time with up to 4 messages, so the plugin's "Images at a time" setting (1–4) is the real
   // concurrency. The plugin expects max_retries: 3.

@@ -67,6 +67,9 @@ import {
   type Upscaler,
   type UpscaleSettings,
   hasTypeFilter,
+  isUpscaler,
+  UPSCALER_INFO,
+  UPSCALERS,
 } from "./plan";
 import type { LibraryImage, LibraryPage, LibrarySort, MediaPreview, MediaUsage, UpscaleResult } from "./upscale";
 import { findUsage, type ResolvedUsage, type UsageIndexResponse } from "./usage-index";
@@ -95,13 +98,26 @@ function exampleSize(megapixels: number): string {
   return `${width}×${Math.round((width * 9) / 16)}`;
 }
 
-const UPSCALER_LABELS: Record<Upscaler, string> = {
-  "cloudflare-images": "Cloudflare Images",
-  pruna: "Pruna (Workers AI)",
+const UPSCALER_NOTES: Record<Upscaler, string> = {
+  "cloudflare-images": `Fast. WebP only, up to ${CLOUDFLARE_WEBP_MAX_SIDE} px per side.`,
+  pruna: "May invent detail in small text.",
+  "recraft-crisp": `Always ${MAX_SCALE}×, so files are large.`,
+  "topaz-standard-2": "PNG or JPEG. Can't read WebP originals.",
+  "topaz-high-fidelity-3": "For photos, and the slowest. PNG or JPEG. Can't read WebP originals.",
 };
+
+function upscalerNote(upscaler: Upscaler): string {
+  const { costPerImage } = UPSCALER_INFO[upscaler];
+  return costPerImage === null ? UPSCALER_NOTES[upscaler] : `Workers AI, about $${costPerImage} per image. ${UPSCALER_NOTES[upscaler]}`;
+}
+
+function outputFormatLabel(format: OutputFormat, upscaler: Upscaler): string {
+  if (format === "webp") return upscaler === "pruna" ? "WebP (quality 90)" : "WebP (lossless)";
+  return format === "png" ? "PNG (lossless)" : "JPEG";
+}
 const MEGAPIXEL_OPTIONS = Array.from({ length: MAX_TARGET_MEGAPIXELS }, (_, index) => index + 1);
 const TARGET_ITEMS = Object.fromEntries(MEGAPIXEL_OPTIONS.map((mp) => [String(mp), `${mp} MP`]));
-const OUTPUT_FORMAT_LABELS: Record<OutputFormat, string> = { webp: "WebP", png: "PNG" };
+const OUTPUT_FORMAT_LABELS: Record<OutputFormat, string> = { webp: "WebP", png: "PNG", jpeg: "JPEG" };
 const FILTER_LABELS: Record<LibraryFilterName, string> = {
   candidates: "Can be upscaled",
   all: "All images",
@@ -1003,7 +1019,7 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
                   <ExternalLink href={CLOUDFLARE_UPSCALE_DOCS}>Learn more</ExternalLink>
                 </>
               ) : (
-                `${UPSCALER_LABELS[settings.upscaler]}, saved as ${format}.`
+                `${UPSCALER_INFO[settings.upscaler].label} on Workers AI, saved as ${format}.`
               )}
             </p>
           </div>
@@ -1196,13 +1212,13 @@ function HowItWorks() {
       <h2 className="text-base font-semibold">How it works</h2>
       <ul className="grid list-disc gap-1 pl-4 text-kumo-subtle">
         <li>
-          Cloudflare Images fetches each image from its public URL, so images behind Cloudflare Access can't be upscaled with it. Pruna
-          reads the file directly.
+          Cloudflare Images fetches each image from its public URL, so images behind Cloudflare Access can't be upscaled with it. The
+          Workers AI upscalers read the file directly.
         </li>
         <li>Images with transparent areas are skipped: AI upscaling turns them black. Animated PNGs are skipped too.</li>
         <li>
-          Cloudflare Images saves WebP up to {CLOUDFLARE_WEBP_MAX_SIDE} px per side, so wide images stop there. Pruna goes up to{" "}
-          {MAX_OUTPUT_SIDE} px.
+          Cloudflare Images saves WebP up to {CLOUDFLARE_WEBP_MAX_SIDE} px per side, so wide images stop there. Pruna and Topaz go up to{" "}
+          {MAX_OUTPUT_SIDE} px. Recraft always upscales {MAX_SCALE}×, up to {UPSCALER_INFO["recraft-crisp"].maxOutputSide} px.
         </li>
         <li>Images used in content get a new, upscaled copy that you swap in. Unused images are replaced in place.</li>
         <li>{REVISIONS_NOTE}</li>
@@ -1229,14 +1245,15 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
   const update = <K extends keyof UpscaleSettings>(key: K, value: UpscaleSettings[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
   const dirty = !sameSettings(draft, settings);
-  const usesPruna = draft.upscaler === "pruna";
+  const info = UPSCALER_INFO[draft.upscaler];
+  const usesWorkersAi = draft.upscaler !== "cloudflare-images";
   const gatewayValid = AI_GATEWAY_ID_PATTERN.test(draft.aiGateway);
 
   const save = async () => {
     setSaving(true);
     setSaveError(null);
     try {
-      // The gateway field is hidden unless Pruna is picked, so an invalid leftover falls back to the saved one.
+      // The gateway field is hidden for Cloudflare Images, so an invalid leftover falls back to the saved one.
       const values = gatewayValid ? draft : { ...draft, aiGateway: settings.aiGateway };
       const saved = await callRoute<UpscaleSettings>("settings/save", values);
       onSaved(saved);
@@ -1257,31 +1274,36 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
             <div>
               <h2 className="text-base font-semibold">Resolution</h2>
               <p className="text-sm text-kumo-subtle">
-                Images below the target are upscaled to it, at most {MAX_SCALE}× and{" "}
-                {usesPruna ? MAX_OUTPUT_SIDE : CLOUDFLARE_WEBP_MAX_SIDE} px per side.
-                {usesPruna ? "" : " Output is WebP."}
+                {info.sizing === "fixed"
+                  ? `Images below the target are upscaled ${MAX_SCALE}×, up to ${info.maxOutputSide} px per side: ${info.label} can't be given a size.`
+                  : `Images below the target are upscaled to it, at most ${MAX_SCALE}× and ${info.maxOutputSide} px per side.`}
+                {usesWorkersAi ? "" : " Output is WebP."}
               </p>
             </div>
             <Select
               label="Upscaler"
               value={draft.upscaler}
-              onValueChange={(value) => update("upscaler", value === "pruna" ? "pruna" : "cloudflare-images")}
-              renderValue={(value) => UPSCALER_LABELS[value === "pruna" ? "pruna" : "cloudflare-images"]}
-              items={{
-                "cloudflare-images": UPSCALER_LABELS["cloudflare-images"],
-                pruna: {
-                  label:
-                    aiBinding === false ? (
-                      <span className="grid">
-                        {UPSCALER_LABELS.pruna}
-                        <span className="text-xs text-kumo-subtle">Needs the AI binding in the wrangler config</span>
-                      </span>
-                    ) : (
-                      UPSCALER_LABELS.pruna
-                    ),
-                  disabled: aiBinding === false,
-                },
-              }}
+              onValueChange={(value) => isUpscaler(value) && update("upscaler", value)}
+              renderValue={(value) => (isUpscaler(value) ? UPSCALER_INFO[value].label : "")}
+              items={Object.fromEntries(
+                UPSCALERS.map((upscaler) => {
+                  const needsBinding = upscaler !== "cloudflare-images" && aiBinding === false;
+                  return [
+                    upscaler,
+                    {
+                      label: (
+                        <span className="grid">
+                          {UPSCALER_INFO[upscaler].label}
+                          <span className="text-xs text-kumo-subtle">
+                            {needsBinding ? "Needs the AI binding in the wrangler config" : upscalerNote(upscaler)}
+                          </span>
+                        </span>
+                      ),
+                      disabled: needsBinding,
+                    },
+                  ];
+                }),
+              )}
             />
             <Radio.Group
               legend="Target"
@@ -1289,34 +1311,41 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
               orientation="horizontal"
               value={String(draft.targetMegapixels)}
               onValueChange={(value) => update("targetMegapixels", Number(value))}
-              description={`About ${exampleSize(draft.targetMegapixels)} at 16:9`}
+              description={
+                info.sizing === "fixed" ? "Only decides which images are upscaled." : `About ${exampleSize(draft.targetMegapixels)} at 16:9`
+              }
             >
               {MEGAPIXEL_OPTIONS.map((mp) => (
                 <Radio.Item key={mp} value={String(mp)} label={`${mp} MP`} />
               ))}
             </Radio.Group>
-            {usesPruna && (
+            {usesWorkersAi && (
               <>
                 <Select
                   label="Output format"
                   value={effectiveOutputFormat(draft)}
-                  onValueChange={(value) => update("outputFormat", value === "png" ? "png" : "webp")}
-                  items={{ webp: "WebP (quality 90)", png: "PNG (lossless)" }}
+                  onValueChange={(value) => {
+                    const format = info.formats.find((option) => option === value);
+                    if (format) update("outputFormat", format);
+                  }}
+                  items={Object.fromEntries(info.formats.map((format) => [format, outputFormatLabel(format, draft.upscaler)]))}
                 />
-                <div className="grid gap-1">
-                  <Switch
-                    label="Enhance fine details"
-                    checked={draft.enhanceDetails}
-                    onCheckedChange={(checked) => update("enhanceDetails", checked)}
-                  />
-                  <p className="text-sm text-kumo-subtle">Sharper textures, but the model may invent detail in small text or diagrams.</p>
-                </div>
+                {draft.upscaler === "pruna" && (
+                  <div className="grid gap-1">
+                    <Switch
+                      label="Enhance fine details"
+                      checked={draft.enhanceDetails}
+                      onCheckedChange={(checked) => update("enhanceDetails", checked)}
+                    />
+                    <p className="text-sm text-kumo-subtle">Sharper textures, but the model may invent detail in small text or diagrams.</p>
+                  </div>
+                )}
                 <Input
                   label="AI Gateway"
                   value={draft.aiGateway}
                   onChange={(event) => update("aiGateway", event.target.value.trim())}
                   error={gatewayValid ? undefined : "Letters, numbers, dashes and underscores, up to 64 characters."}
-                  description={`Pruna is billed through this gateway's AI Gateway credits, so it needs authentication on and Unified billing. "default" is created on first use.`}
+                  description={`${info.label} is billed through this gateway's AI Gateway credits, so it needs authentication on and Unified billing. "default" is created on first use.`}
                 />
               </>
             )}
@@ -1390,7 +1419,7 @@ function SettingsTab({ settings, onSaved }: { settings: UpscaleSettings; onSaved
               >
                 Discard
               </Button>
-              <Button variant="primary" loading={saving} disabled={usesPruna && !gatewayValid} onClick={save}>
+              <Button variant="primary" loading={saving} disabled={usesWorkersAi && !gatewayValid} onClick={save}>
                 Save changes
               </Button>
             </span>
@@ -1550,7 +1579,7 @@ function PageShell({ page, children }: PageShellProps) {
           <header className="flex flex-wrap items-center justify-between gap-3 border-b border-kumo-line pb-4">
             <h1 className="text-2xl font-semibold">{PAGE_TITLES[page]}</h1>
             <Badge variant="secondary">
-              {UPSCALER_LABELS[settings.upscaler]} · target {settings.targetMegapixels} MP
+              {UPSCALER_INFO[settings.upscaler].label} · target {settings.targetMegapixels} MP
             </Badge>
           </header>
           {children(settings, setSettings)}
