@@ -253,8 +253,16 @@ export async function previewReplace(
   originalId: string,
 ): Promise<{ posts: PostPreview[]; otherReferences: string[] }> {
   const usage = await api.findUsage(originalId);
-  const posts = await Promise.all(
-    usage.entries.map(async (entry) => {
+  return {
+    posts: await previewPosts(api, usage.entries),
+    otherReferences: usage.otherReferences.filter((label) => label !== "SEO image"),
+  };
+}
+
+/** The publishing state, locale and title of posts that use an image, without scanning for them. */
+export async function previewPosts(api: Pick<ReplaceApi, "getContent">, entries: MediaUsage["entries"]): Promise<PostPreview[]> {
+  return Promise.all(
+    entries.map(async (entry) => {
       const { item } = await api.getContent(entry.collection, entry.id);
       const title = entry.title ?? (typeof item.data.title === "string" ? item.data.title : null);
       const state = publishingState(item);
@@ -269,5 +277,4 @@ export async function previewReplace(
       };
     }),
   );
-  return { posts, otherReferences: usage.otherReferences.filter((label) => label !== "SEO image") };
 }

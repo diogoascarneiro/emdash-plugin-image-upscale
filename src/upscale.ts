@@ -12,6 +12,7 @@ import {
 } from "./transparency";
 import { isAiBinding, runUpscaleModel, type AiBinding } from "./model";
 import { runWithConcurrency } from "./pool";
+import { liveUrl } from "./live-url";
 import * as sqlite from "./sqlite";
 import {
   archivedOriginalFilename,
@@ -360,22 +361,45 @@ export interface EntryInfo {
   /** Shared by the translations of one entry. */
   translationGroup: string | null;
   slug: string | null;
+  /** The published page's path; null when the entry isn't live. */
+  liveUrl: string | null;
 }
 
-/** Locale, translation group and slug of content entries, for grouping translations in the admin. */
+/** Locale, translation group, slug and live URL of content entries, for listing them in the admin. */
 export async function findEntryInfo(entries: ReadonlyArray<{ collection: string; id: string }>): Promise<EntryInfo[]> {
   const db = getDb();
-  const known = new Set(await contentCollectionSlugs(db));
+  const { rows: collections } = await sql<{ slug: string; url_pattern: string | null; routable: number }>`
+    SELECT slug, url_pattern, routable FROM _emdash_collections`.execute(db);
+  const known = new Map(collections.filter(({ slug }) => COLLECTION_SLUG_PATTERN.test(slug)).map((row) => [row.slug, row]));
+  const i18n = getI18nConfig() ?? null;
   const byCollection = new Map<string, string[]>();
   for (const { collection, id } of entries)
     if (known.has(collection)) byCollection.set(collection, [...(byCollection.get(collection) ?? []), id]);
   const found: EntryInfo[] = [];
   for (const [collection, ids] of byCollection) {
     const idMatches = isPostgres(db) ? sql`id = ANY(${ids}::text[])` : sql`id IN ${sqlite.jsonValues(ids)}`;
-    const { rows } = await sql<{ id: string; locale: string | null; translation_group: string | null; slug: string | null }>`
-      SELECT id, locale, translation_group, slug FROM ${sql.table(`ec_${collection}`)} WHERE ${idMatches}`.execute(db);
-    for (const row of rows)
-      found.push({ collection, id: row.id, locale: row.locale, translationGroup: row.translation_group, slug: row.slug });
+    const { rows } = await sql<{
+      id: string;
+      locale: string | null;
+      translation_group: string | null;
+      slug: string | null;
+      status: string | null;
+      published_at: string | Date | null;
+    }>`
+      SELECT id, locale, translation_group, slug, status, published_at FROM ${sql.table(`ec_${collection}`)} WHERE ${idMatches}`.execute(
+      db,
+    );
+    for (const { id, locale, translation_group: translationGroup, slug, status, published_at: publishedAt } of rows)
+      found.push({
+        collection,
+        id,
+        locale,
+        translationGroup,
+        slug,
+        liveUrl: known.get(collection)?.routable
+          ? liveUrl({ collection, id, slug, locale, status, publishedAt }, known.get(collection)?.url_pattern ?? null, i18n)
+          : null,
+      });
   }
   return found;
 }

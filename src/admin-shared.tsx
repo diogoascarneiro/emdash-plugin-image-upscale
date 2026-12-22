@@ -104,7 +104,7 @@ export function Thumbnail({ image, size = "sm" }: { image: Pick<MediaPreview, "f
       onError={(event) => fallBackToOriginal(event, image.fileUrl)}
       alt=""
       loading="lazy"
-      className={`${THUMB_SIZES[size]} shrink-0 rounded-md bg-kumo-tint object-cover`}
+      className={`${THUMB_SIZES[size]} shrink-0 rounded-md bg-kumo-tint object-contain`}
     />
   );
 }
@@ -238,6 +238,16 @@ export function UsedInList({ entries, limit = Infinity, more = false }: UsedInLi
         </p>
       )}
     </>
+  );
+}
+
+/** Where a post can be opened: EmDash's editor, and the public page when it's live. */
+export function EntryLinks({ collection, id, liveUrl }: { collection: string; id: string; liveUrl: string | null | undefined }) {
+  return (
+    <span className="flex flex-wrap items-center gap-3">
+      <ExternalLink href={editorUrl(collection, id)}>Edit in EmDash</ExternalLink>
+      {liveUrl && <ExternalLink href={liveUrl}>View live</ExternalLink>}
+    </span>
   );
 }
 

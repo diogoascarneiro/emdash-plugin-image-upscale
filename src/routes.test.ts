@@ -469,7 +469,7 @@ describe("MCP tools", () => {
     const upscale = vi.spyOn(routes.upscale, "handler").mockResolvedValue({});
     await routes["mcp/upscale"].handler(routeContext({ mediaId: "A", allowTransparent: true }, { targetMegapixels: "2" }));
     expect(upscale.mock.lastCall?.[0].input).toMatchObject({ allowTransparent: true, deleteOriginal: false });
-    expect(mcpTools.upscale_image.input.shape.allowTransparent.description).toMatch(/black or a solid colour/);
+    expect(mcpTools.upscale_image.input.shape.allowTransparent.description).toMatch(/solid color, usually white or black/);
   });
 
   it("starts batches that keep originals, by ids or by filter", async () => {

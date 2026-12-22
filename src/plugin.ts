@@ -13,7 +13,7 @@ export const PLUGIN_STORAGE = { ...BATCH_STORAGE, ...COPIES_STORAGE, ...TRANSPAR
 export function createPlugin() {
   return definePlugin({
     id: "image-upscale",
-    version: "0.2.1",
+    version: "0.2.2",
     capabilities: ["media:read", "media:bytes:read", "media:write"],
     storage: PLUGIN_STORAGE,
     hooks: {

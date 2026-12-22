@@ -3,6 +3,7 @@ import {
   deletesOriginal,
   goesLive,
   postKey,
+  previewPosts,
   previewReplace,
   publishingState,
   replaceInPosts,
@@ -468,6 +469,41 @@ describe("previewReplace", () => {
     const api = fakeApi({ a: { item: item({ id: "a", data: {} }) } });
     const { posts } = await previewReplace(api.asApi(), from.id);
     expect(posts[0]!.title).toBeNull();
+  });
+});
+
+describe("previewPosts", () => {
+  const entries = [
+    { collection: "posts", id: "a", title: null },
+    { collection: "posts", id: "b", title: "Entry title" },
+  ];
+
+  it("reads the given entries without scanning for usage, and matches previewReplace", async () => {
+    const api = fakeApi({
+      a: { item: item({ id: "a", data: { title: "From data" } }) },
+      b: { item: publishedItem({ id: "b", locale: "ja-JP", translationGroup: "G1" }) },
+    });
+    const posts = await previewPosts(api.asApi(), entries);
+    expect(api.findUsage).not.toHaveBeenCalled();
+    expect(api.getContent).toHaveBeenCalledTimes(2);
+    expect(posts).toMatchObject([
+      { id: "a", title: "From data", state: "draft", locale: null },
+      { id: "b", title: "Entry title", state: "published", locale: "ja-JP" },
+    ]);
+    api.findUsage.mockResolvedValue({ entries, otherReferences: [] });
+    expect((await previewReplace(api.asApi(), from.id)).posts).toEqual(posts);
+  });
+
+  it("returns nothing for no entries", async () => {
+    const api = fakeApi({});
+    expect(await previewPosts(api.asApi(), [])).toEqual([]);
+    expect(api.getContent).not.toHaveBeenCalled();
+  });
+
+  it("fails as a whole when one entry can't be read, leaving the caller to fall back", async () => {
+    const api = fakeApi({ a: { item: item({ id: "a" }) } });
+    api.getContent.mockRejectedValueOnce(new Error("Not found"));
+    await expect(previewPosts(api.asApi(), entries)).rejects.toThrow("Not found");
   });
 });
 

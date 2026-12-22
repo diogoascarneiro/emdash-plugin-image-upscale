@@ -240,16 +240,17 @@ interface BatchBarProps {
   settings: UpscaleSettings;
   queueEnabled: boolean;
   onClear: () => void;
-  onQueued: () => void;
+  jobsUrl: string;
 }
 
-export function BatchBar({ selection, matching, settings, queueEnabled, onClear, onQueued }: BatchBarProps) {
-  const toasts = useKumoToastManager();
+export function BatchBar({ selection, matching, settings, queueEnabled, onClear, jobsUrl }: BatchBarProps) {
   const [runner, setRunner] = useState<Runner>("browser");
   const [deleteOriginals, setDeleteOriginals] = useState(false);
   const [allowTransparent, setAllowTransparent] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [starting, setStarting] = useState(false);
+  // How many images the started server job has; the selection is only cleared once its dialog closes, since that removes this bar.
+  const [queuedCount, setQueuedCount] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const count = matching ? Math.min(matching.total, MAX_BATCH_IMAGES) : selection.size;
   const label = matching ? `All ${count} matching images` : `${plural(count, "selected image")}`;
@@ -302,10 +303,8 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
         allowTransparent,
         expectedSettings: { upscaler: settings.upscaler, targetMegapixels: settings.targetMegapixels },
       });
-      toasts.add({ title: `Queued ${plural(job.total, "image")}`, variant: "success" });
       setConfirmOpen(false);
-      onClear();
-      onQueued();
+      setQueuedCount(job.total);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -323,7 +322,7 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
           </Button>
         </div>
         <Button variant="primary" disabled={count === 0} onClick={openConfirm}>
-          Upscale {plural(count, "image")}…
+          Upscale {plural(count, "image")}
         </Button>
       </div>
 
@@ -383,11 +382,11 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
                 checked={allowTransparent}
                 onCheckedChange={(checked) => setAllowTransparent(checked)}
               />
-              <p className="text-sm text-kumo-subtle">
-                {allowTransparent
-                  ? `Their see-through areas will probably turn black or a solid colour. ${TRANSPARENCY_ADVICE}`
-                  : "Off: they're skipped."}
-              </p>
+              {allowTransparent && (
+                <p className="text-sm text-kumo-subtle">
+                  Their see-through areas will likely turn into a solid color, usually white or black. {TRANSPARENCY_ADVICE}
+                </p>
+              )}
             </div>
             {error && <Banner variant="error" title="Couldn't start the batch" description={error} />}
           </div>
@@ -401,6 +400,24 @@ export function BatchBar({ selection, matching, settings, queueEnabled, onClear,
               onClick={() => (queued ? void startServerJob() : openBrowserRun())}
             >
               {queued ? "Queue" : "Start"} {plural(count, "image")}
+            </Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
+
+      <Dialog.Root open={queuedCount !== null} onOpenChange={(open) => !open && onClear()}>
+        <Dialog className="w-full max-w-md p-6" size="sm">
+          <Dialog.Title className="text-lg font-semibold">Batch started</Dialog.Title>
+          <Dialog.Description className="mt-2 text-sm text-kumo-subtle">
+            {plural(queuedCount ?? 0, "image")} {queuedCount === 1 ? "is" : "are"} being upscaled on the server. It keeps going if you close
+            this tab.
+          </Dialog.Description>
+          <div className="mt-6 flex justify-end gap-2">
+            <Button variant="secondary" onClick={onClear}>
+              Stay in Media library
+            </Button>
+            <Button variant="primary" onClick={() => window.location.assign(jobsUrl)}>
+              View batch jobs
             </Button>
           </div>
         </Dialog>

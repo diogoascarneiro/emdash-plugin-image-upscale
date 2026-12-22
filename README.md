@@ -8,7 +8,7 @@ up originals nothing uses.
 
 - **Media library page.** Lists every image with its size now and after upscaling, searchable by filename or by the slug
   of content that uses it. Open one, pick a target (1–4 MP) and upscale it. An image with an upscaled copy shows a
-  before/after slider.
+  before/after slider, or both side by side.
   - Images used in content get a new copy named `<name>-upscaled.<ext>`; the original isn't touched.
   - Unused images are replaced in place after a confirm step, so they keep their id, alt text and caption. The old file
     is kept as "(original)" unless you turn that off.
@@ -16,7 +16,8 @@ up originals nothing uses.
   the copy (featured images, images in the body, galleries and the SEO image) and are published or saved as drafts.
   Posts with unpublished edits are only saved as drafts.
 - **Cleanup page.** Three steps with counts: originals to replace in posts, replaced originals to delete, and images
-  nothing uses. Every delete re-checks usage first and is skipped if the image is in use.
+  nothing uses. Every delete re-checks usage first and is skipped if the image is in use. You have 10 seconds to undo a
+  delete before it starts, and can stop it while it runs; deleted files can't be restored.
 - **Batch upscaling.** Pick images (or everything matching a search) and run them in a browser tab or on a Cloudflare
   Queue. The Batch jobs page shows progress, failures and retries.
 - **Translations and content types.** Translations are listed under the entry in the site's default locale. Sites with
@@ -26,11 +27,10 @@ up originals nothing uses.
 - **MCP tools (optional).** `find_images`, `upscale_image`, `start_batch` and `batch_jobs` let agents find and upscale
   images. None of them delete anything. An admin enables MCP for the plugin in EmDash, and tokens need the `mcp:tools`
   scope.
-- **Safety.** Upscaling will probably fill see-through areas in with black or a solid colour, so images with
-  transparency are only upscaled after a confirmation: a dialog for one image, an opt-in for a batch, or
-  `allowTransparent` for the `upscale_image` MCP tool. Automatic upscaling always skips them, and animated images are
-  never upscaled. Output with the wrong size or shape is thrown away, and the media swap only commits if nothing changed
-  during the upscale.
+- **Safety.** See-through areas will likely turn into a solid color, usually white or black, so images with transparency
+  are only upscaled after a confirmation: a dialog for one image, an opt-in for a batch, or `allowTransparent` for the
+  `upscale_image` MCP tool. Automatic upscaling always skips them, and animated images are never upscaled. Output with
+  the wrong size or shape is thrown away, and the media swap only commits if nothing changed during the upscale.
 
 ## Requirements
 
@@ -76,8 +76,8 @@ out.
 - **Topaz Gigapixel Standard 2 and High Fidelity 3** are the most expensive. High Fidelity 3 is tuned for photos and is
   the slowest, up to about a minute per image. Neither reads WebP, so WebP originals are skipped. If the saved output
   format is WebP, they save PNG instead.
-- **Images with transparent areas.** Upscaling will probably fill them in with black or a solid colour. Topaz Gigapixel
-  High Fidelity 3 did best in testing, and even its results may not be perfect.
+- **Images with transparent areas.** Those areas will likely turn into a solid color, usually white or black. Topaz
+  Gigapixel High Fidelity 3 did best in testing, and even its results may not be perfect.
 
 Prices were measured at a 2 MP target. The batch confirm shows an estimate before a batch starts. A batch keeps the
 upscaler, output format and target it was confirmed with, even if Settings change while it runs.
@@ -229,8 +229,8 @@ To try a local build in a site, pack it and install the tarball, so peer depende
 published package would:
 
 ```sh
-pnpm pack                                   # emdash-plugin-image-upscale-0.2.1.tgz
-cd ../my-site && pnpm add ../emdash-plugin-image-upscale/emdash-plugin-image-upscale-0.2.1.tgz
+pnpm pack                                   # emdash-plugin-image-upscale-0.2.2.tgz
+cd ../my-site && pnpm add ../emdash-plugin-image-upscale/emdash-plugin-image-upscale-0.2.2.tgz
 ```
 
 pnpm keeps its copy of a tarball with the same name and version. After re-packing, reinstall it in the site with

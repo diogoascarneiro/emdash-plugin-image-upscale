@@ -1,6 +1,6 @@
 {
   "name": "emdash-plugin-image-upscale",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Native EmDash plugin that upscales small media-library images with AI (Cloudflare Images or Pruna on Workers AI), swaps the copies into posts and cleans up originals nothing uses.",
   "license": "MIT",
   "author": "Diogo Carneiro",

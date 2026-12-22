@@ -280,7 +280,7 @@ export function archivedOriginalFilename(originalFilename: string): string {
 /** Transparent images are only upscaled when someone confirms it; this route error code asks the admin to. */
 export const TRANSPARENT_IMAGE_CODE = "TRANSPARENT_IMAGE";
 export const TRANSPARENT_IMAGE_MESSAGE =
-  "The image has transparent areas, which upscaling will probably fill in with black or a solid colour.";
+  "The image has transparent areas, which will likely turn into a solid color, usually white or black.";
 
 /** An error whose message is written for the people using the admin, so it can be shown to them as is. */
 export class UpscaleError extends Error {}

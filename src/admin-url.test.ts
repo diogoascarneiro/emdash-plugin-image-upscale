@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { leaveImageEntry, readUrlState, showImageEntry, urlSearch } from "./admin";
+import { leaveImageEntry, libraryDescription, readUrlState, showImageEntry, urlSearch } from "./admin";
+import { DEFAULT_SETTINGS } from "./plan";
 
 describe("library URL state", () => {
   it("leaves defaults out, so the plain page has a clean URL", () => {
@@ -104,5 +105,14 @@ describe("image history entries", () => {
     showImageEntry(history.win, "/library?image=B", "B", true);
     expect(leaveImageEntry(history.win)).toBe(false);
     expect(history.urls()).toEqual(["/library?image=B"]);
+  });
+});
+
+describe("libraryDescription", () => {
+  it("names the formats the chosen upscaler reads, for both filters", () => {
+    const topaz = { ...DEFAULT_SETTINGS, upscaler: "topaz-standard-2", targetMegapixels: 3 } as const;
+    expect(libraryDescription("candidates", topaz)).toMatch(/below your 3 MP target .* formats other than PNG and JPEG\.$/);
+    expect(libraryDescription("all", topaz)).toMatch(/isn't a PNG or JPEG\.$/);
+    expect(libraryDescription("all", DEFAULT_SETTINGS)).toMatch(/isn't a PNG, JPEG or WebP\.$/);
   });
 });

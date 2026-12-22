@@ -17,14 +17,14 @@ import {
   Tooltip,
   useKumoToastManager,
 } from "@cloudflare/kumo";
-import { ArrowLeftIcon, ArrowSquareOutIcon, CaretRightIcon, CheckCircleIcon, ImagesIcon } from "@phosphor-icons/react";
+import { ArrowLeftIcon, ArrowSquareOutIcon, CaretRightIcon, CheckCircleIcon, ImagesIcon, TrashIcon } from "@phosphor-icons/react";
 import { apiFetch, parseApiResponse } from "emdash/plugin-utils";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "react";
 import { callRoute, editorUrl, errorMessage, RouteError } from "./admin-api";
 import { runWithConcurrency } from "./pool";
 import { BatchBar, BatchJobsTab, BatchRunPage, useJobsOverview } from "./admin-batch";
 import { pluginPageUrl } from "./batch-run";
-import { DeleteBar, LinkOlderCopies } from "./admin-cleanup";
+import { DeleteBar, DeleteDialog, LinkOlderCopies, type DeleteTarget } from "./admin-cleanup";
 import { ReplaceBar, ReplaceDialog, type ReplacePair } from "./admin-replace";
 import { InlineReplace } from "./admin-replace";
 import {
@@ -77,7 +77,8 @@ import {
 import type { LibraryImage, LibraryPage, LibrarySort, MediaPreview, MediaUsage, UpscaleResult } from "./upscale";
 import { findUsage, type ResolvedUsage, type UsageIndexResponse } from "./usage-index";
 
-const THUMBNAIL_WIDTH = 80;
+const THUMBNAIL_WIDTH = 144;
+const THUMBNAIL_HEIGHT = 96;
 const PREVIEW_WIDTH = 640;
 const CLOUDFLARE_UPSCALE_DOCS = "https://developers.cloudflare.com/images/optimization/features/#upscale";
 const SEARCH_DEBOUNCE_MS = 300;
@@ -175,6 +176,20 @@ function cleanupStepDescription(step: LibraryFilterName, words: ContentWords): s
   return step === "unused" ? "Images nothing uses, with or without an upscaled copy." : "";
 }
 
+function listOf(words: string[], joiner: string): string {
+  return words.length > 1 ? `${words.slice(0, -1).join(", ")} ${joiner} ${words.at(-1)}` : (words[0] ?? "");
+}
+
+/** The library's subtitle: what the filter shows, and why an image can or can't be upscaled. */
+export function libraryDescription(filter: LibraryFilterName, { upscaler, targetMegapixels }: UpscaleSettings): string {
+  const { label, inputTypes } = UPSCALER_INFO[upscaler];
+  const names: Record<string, string> = { "image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WebP" };
+  const types = Object.keys(names).flatMap((type) => (inputTypes.has(type) ? [names[type]!] : []));
+  if (filter === "all")
+    return `Every image. A tag shows why one can't be upscaled: it's already ${targetMegapixels} MP or more, over 10 MB, too small to reach 1 MP, would gain too little, or isn't a ${listOf(types, "or")}.`;
+  return `Images below your ${targetMegapixels} MP target that ${label} can enlarge. Hidden: images already at ${targetMegapixels} MP or more, over 10 MB, too small to reach 1 MP or with too little to gain, and formats other than ${listOf(types, "and")}.`;
+}
+
 function CleanupStepLabel({ step, summary }: { step: LibraryFilterName; summary: CleanupSummary | null }) {
   const count = summary?.counts?.[step];
   return (
@@ -221,7 +236,6 @@ interface LibraryTabProps {
   allMatching: boolean;
   onAllMatchingChange: (allMatching: boolean) => void;
   queueEnabled: boolean;
-  onQueued: () => void;
   /** Cleanup step counts and the last "Find older copies" run; null until loaded. */
   cleanupSummary: CleanupSummary | null;
   /** Called after anything that changes what the Cleanup steps hold. */
@@ -236,8 +250,8 @@ function RowThumbnail({ image }: { image: Pick<LibraryImage, "fileUrl" | "mimeTy
       alt=""
       loading="lazy"
       width={THUMBNAIL_WIDTH}
-      height={THUMBNAIL_WIDTH}
-      className="h-10 w-10 shrink-0 rounded-md object-cover"
+      height={THUMBNAIL_HEIGHT}
+      className="h-24 w-36 shrink-0 rounded-md bg-kumo-tint object-contain p-1"
     />
   );
 }
@@ -347,10 +361,10 @@ function LibraryTab({
   allMatching,
   onAllMatchingChange,
   queueEnabled,
-  onQueued,
   cleanupSummary,
   onCleanupChanged,
 }: LibraryTabProps) {
+  const [deleting, setDeleting] = useState<DeleteTarget | null>(null);
   const [replaceOne, setReplaceOne] = useState<ReplacePair | null>(null);
   const [data, setData] = useState<LibraryResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -400,15 +414,19 @@ function LibraryTab({
   const canSelect = (image: LibraryImage) =>
     action === "delete" ||
     (action === "replace" ? image.copy !== null : planUpscale(image, settings.targetMegapixels, settings.upscaler).upscale);
-  for (const image of data?.items ?? []) if (image.copy) pairsSeen.set(image.id, { original: image, copy: image.copy });
   const rowUsage = useRowUsage(
     (data?.items ?? []).map((image) => image.id),
     action === "replace",
     refreshKey,
   );
+  for (const image of data?.items ?? []) {
+    if (!image.copy) continue;
+    const usage = rowUsage.get(image.id);
+    pairsSeen.set(image.id, { original: image, copy: image.copy, usedIn: usage && "entries" in usage ? usage.entries : undefined });
+  }
   // In the replace view an image already has its copy, so opening it goes straight to replacing.
   const openImage = (image: LibraryImage) =>
-    action === "replace" && image.copy ? setReplaceOne({ original: image, copy: image.copy }) : onSelect(image);
+    action === "replace" && image.copy ? setReplaceOne(pairsSeen.get(image.id) ?? null) : onSelect(image);
   const selectable = (data?.items ?? []).filter(canSelect);
   const pageSelected = selectable.length > 0 && selectable.every((image) => allMatching || selection.has(image.id));
   const pagePartlySelected = !pageSelected && selectable.some((image) => selection.has(image.id));
@@ -434,18 +452,6 @@ function LibraryTab({
 
   return (
     <div className="grid gap-4">
-      {view === "cleanup" && (
-        <div className="grid gap-2">
-          <Tabs
-            variant="segmented"
-            aria-label="Cleanup step"
-            value={filter}
-            onValueChange={(value) => onQueryChange({ ...query, page: 1, filter: viewFilter(view, value) })}
-            tabs={VIEW_FILTERS.cleanup.map((step) => ({ value: step, label: <CleanupStepLabel step={step} summary={cleanupSummary} /> }))}
-          />
-          <p className="text-sm text-kumo-subtle">{cleanupStepDescription(filter, site.words)}</p>
-        </div>
-      )}
       <div className="flex flex-wrap items-end gap-3">
         <div className="min-w-0 flex-1">
           <Input
@@ -495,12 +501,8 @@ function LibraryTab({
           <DeleteBar
             selection={selection}
             matching={allMatching && data ? { filter: libraryFilter(query), total: data.total } : null}
-            imagesAtATime={settings.imagesAtATime}
             onClear={clearSelection}
-            onDeleted={() => {
-              clearSelection();
-              refresh();
-            }}
+            onDelete={setDeleting}
           />
         ) : (
           <BatchBar
@@ -509,7 +511,7 @@ function LibraryTab({
             settings={settings}
             queueEnabled={queueEnabled}
             onClear={clearSelection}
-            onQueued={onQueued}
+            jobsUrl={pageUrl("jobs")}
           />
         ))}
 
@@ -610,7 +612,7 @@ function LibraryTab({
                 {data.items.map((image) => {
                   const plan = planUpscale(image, settings.targetMegapixels, settings.upscaler);
                   return (
-                    <Table.Row key={image.id} className="group cursor-pointer" onClick={() => openImage(image)}>
+                    <Table.Row key={image.id} className="cursor-pointer" onClick={() => openImage(image)}>
                       <Table.Cell>
                         <span onClick={stopRowClick} onKeyDown={stopRowClick}>
                           <Checkbox
@@ -743,14 +745,21 @@ function LibraryTab({
                             Replace…
                           </Button>
                         ) : plan.upscale && action === "upscale" ? (
-                          // Shown on the hovered or focused row only, so the page isn't a column of buttons.
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            className="opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus:opacity-100"
-                          >
+                          <Button size="sm" variant="secondary">
                             Upscale
                           </Button>
+                        ) : cleanup ? (
+                          <span onClick={stopRowClick} onKeyDown={stopRowClick}>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              shape="square"
+                              className="text-kumo-danger"
+                              icon={TrashIcon}
+                              aria-label={`Delete ${image.filename}`}
+                              onClick={() => setDeleting({ images: [{ id: image.id, filename: image.filename }] })}
+                            />
+                          </span>
                         ) : (
                           <Button size="sm" variant="ghost" shape="square" icon={CaretRightIcon} aria-label={`View ${image.filename}`} />
                         )}
@@ -768,6 +777,22 @@ function LibraryTab({
             />
           </>
         )
+      )}
+      {deleting && (
+        <DeleteDialog
+          target={deleting}
+          imagesAtATime={settings.imagesAtATime}
+          onClose={(ran) => {
+            setDeleting(null);
+            if (!ran) return;
+            if ("matching" in deleting) clearSelection();
+            else {
+              const gone = new Set(deleting.images.map((image) => image.id));
+              onSelectionChange(new Map([...selection].filter(([id]) => !gone.has(id))));
+            }
+            refresh();
+          }}
+        />
       )}
       {replaceOne && (
         <ReplaceDialog
@@ -842,7 +867,11 @@ function CompareSlider({ before, after }: { before: MediaPreview; after: MediaPr
   const [position, setPosition] = useState(50);
   const ratio = after.width && after.height ? `${after.width} / ${after.height}` : undefined;
   return (
-    <div className="grid gap-2">
+    // Narrowed for tall images, so the whole comparison and its slider fit on the screen.
+    <div
+      className="mx-auto grid w-full gap-2"
+      style={{ maxWidth: after.width && after.height ? `calc(70vh * ${after.width / after.height})` : undefined }}
+    >
       <div className="relative overflow-hidden rounded-md bg-kumo-tint" style={{ aspectRatio: ratio }}>
         <img
           src={thumbnailUrl(after.fileUrl, after.mimeType, PREVIEW_WIDTH * 2)}
@@ -881,23 +910,64 @@ function CompareSlider({ before, after }: { before: MediaPreview; after: MediaPr
   );
 }
 
+/** Original and upscaled copy next to each other, shown at the same size. */
+function CompareSideBySide({ before, after }: { before: MediaPreview; after: MediaPreview }) {
+  const figure = (label: string, image: MediaPreview, src: string) => (
+    <figure className="grid gap-2">
+      <img
+        src={src}
+        onError={(event) => fallBackToOriginal(event, image.fileUrl)}
+        alt={`${label}: ${image.filename}`}
+        className="w-full rounded-md bg-kumo-tint object-contain"
+        style={{ aspectRatio: after.width && after.height ? `${after.width} / ${after.height}` : undefined }}
+      />
+      <figcaption className="text-xs text-kumo-subtle tabular-nums">
+        {label} · {formatDimensions(image.width, image.height)}
+      </figcaption>
+    </figure>
+  );
+  return (
+    <div className="grid gap-4 md:grid-cols-2">
+      {figure("Before", before, before.fileUrl)}
+      {figure("After", after, thumbnailUrl(after.fileUrl, after.mimeType, PREVIEW_WIDTH * 2))}
+    </div>
+  );
+}
+
 /** Shown in place of the preview when the image already has an upscaled copy. */
-function CopyComparison({ original, copy, usedIn }: { original: LibraryImage; copy: MediaPreview; usedIn: number }) {
+function CopyComparison({ original, copy, usedIn }: { original: LibraryImage; copy: MediaPreview; usedIn: MediaUsage["entries"] }) {
   const [replacing, setReplacing] = useState(false);
+  const [compareView, setCompareView] = useState("slider");
   const { words } = useSite();
   return (
     <div className="grid gap-3">
-      <p className="text-sm font-medium">Already has an upscaled copy</p>
-      <CompareSlider before={original} after={copy} />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 className="text-base font-semibold">Compare with its upscaled copy</h3>
+        <Tabs
+          variant="segmented"
+          size="sm"
+          className="w-fit"
+          aria-label="Comparison view"
+          value={compareView}
+          onValueChange={setCompareView}
+          tabs={[
+            { value: "slider", label: "Slider" },
+            { value: "side-by-side", label: "Side by side" },
+          ]}
+        />
+      </div>
+      {compareView === "slider" ? <CompareSlider before={original} after={copy} /> : <CompareSideBySide before={original} after={copy} />}
       <div className="flex flex-wrap items-center gap-3 text-sm">
-        {usedIn > 0 && (
+        {usedIn.length > 0 && (
           <Button size="sm" variant="primary" onClick={() => setReplacing(true)}>
             Replace in {words.area}…
           </Button>
         )}
         <ExternalLink href={copy.fileUrl}>Open copy</ExternalLink>
       </div>
-      {replacing && <ReplaceDialog pairs={[{ original, copy }]} open onClose={() => setReplacing(false)} onReplaced={() => undefined} />}
+      {replacing && (
+        <ReplaceDialog pairs={[{ original, copy, usedIn }]} open onClose={() => setReplacing(false)} onReplaced={() => undefined} />
+      )}
     </div>
   );
 }
@@ -912,12 +982,10 @@ interface CompletedUpscale {
 interface ImageDetailProps {
   image: LibraryImage;
   settings: UpscaleSettings;
-  backLabel: string;
-  onBack: () => void;
   onDone: (completed: CompletedUpscale) => void;
 }
 
-function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetailProps) {
+function ImageDetail({ image, settings, onDone }: ImageDetailProps) {
   const [usage, setUsage] = useState<ResolvedUsage | null>(null);
   const [usageError, setUsageError] = useState<string | null>(null);
   const [target, setTarget] = useState(settings.targetMegapixels);
@@ -1000,7 +1068,7 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
   ];
   const outcomes = transparent
     ? [
-        "This image has see-through areas, which will probably turn black or a solid colour",
+        "This image has see-through areas, which will likely turn into a solid color, usually white or black",
         TRANSPARENCY_ADVICE,
         ...(replaces ? replaceOutcomes : ["It's used in content, so the upscale is saved as a new copy and the original isn't touched"]),
       ]
@@ -1008,22 +1076,13 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
 
   return (
     <div className="grid gap-4">
-      <div className="flex min-w-0 items-center gap-2 text-sm">
-        <Button variant="ghost" size="sm" icon={ArrowLeftIcon} onClick={onBack}>
-          {backLabel}
-        </Button>
-        <span className="text-kumo-subtle">/</span>
-        <h2 className="truncate text-sm font-semibold" title={image.filename}>
-          {image.filename}
-        </h2>
-      </div>
-
       <ImagesReachableBanner />
 
-      <div className="grid items-start gap-4 md:grid-cols-2">
-        <section className="grid gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
+      {/* A comparison gets the full width, with the upscale options under it. */}
+      <div className={`grid items-start gap-4 ${image.copy ? "" : "md:grid-cols-2"}`}>
+        <section className="grid min-w-0 gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
           {image.copy ? (
-            <CopyComparison original={image} copy={image.copy} usedIn={usage?.entries.length ?? 0} />
+            <CopyComparison original={image} copy={image.copy} usedIn={usage?.entries ?? []} />
           ) : (
             <a href={image.fileUrl} target="_blank" rel="noopener noreferrer" className="flex justify-center rounded-md bg-kumo-tint p-2">
               <img
@@ -1039,7 +1098,7 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
               {fileType(image.mimeType)} · {formatBytes(image.size)} · uploaded {formatDate(image.createdAt)}
             </span>
             <a href={image.fileUrl} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-kumo-link">
-              Open full size <ArrowSquareOutIcon size={14} aria-hidden />
+              {image.copy ? "Open original" : "Open full size"} <ArrowSquareOutIcon size={14} aria-hidden />
               <span className="sr-only">(opens in a new tab)</span>
             </a>
           </div>
@@ -1047,7 +1106,7 @@ function ImageDetail({ image, settings, backLabel, onBack, onDone }: ImageDetail
 
         <section className="grid gap-4 rounded-lg border border-kumo-line bg-kumo-base p-4">
           <div>
-            <h3 className="text-base font-semibold">Upscale</h3>
+            <h3 className="text-base font-semibold">{image.copy ? "Upscale again" : "Upscale"}</h3>
             <p className="text-sm text-kumo-subtle">
               {settings.upscaler === "cloudflare-images" ? (
                 <>
@@ -1253,8 +1312,8 @@ function HowItWorks() {
           Workers AI upscalers read the file directly.
         </li>
         <li>
-          Images with transparent areas ask for confirmation first: upscaling will probably fill those areas in. Batches skip them unless
-          you tick the option, and automatic upscaling always skips them. Animated PNGs are never upscaled.
+          Images with transparent areas ask for confirmation first: those areas will likely turn into a solid color, usually white or black.
+          Batches skip them unless you tick the option, and automatic upscaling always skips them. Animated PNGs are never upscaled.
         </li>
         <li>
           Cloudflare Images saves WebP up to {CLOUDFLARE_WEBP_MAX_SIDE} px per side, so wide images stop there. Pruna and Topaz go up to{" "}
@@ -1558,8 +1617,15 @@ function useImageUrl(view: LibraryView) {
       setQuery(state.query);
       setImageId(state.imageId);
     };
+    // The sidebar link to this same page only pushes a URL, which fires no popstate.
+    const syncPush = (event: Event & { navigationType?: string }) => event.navigationType === "push" && sync();
+    const { navigation } = window as { navigation?: EventTarget }; // Not in TypeScript's DOM types yet.
     window.addEventListener("popstate", sync);
-    return () => window.removeEventListener("popstate", sync);
+    navigation?.addEventListener("currententrychange", syncPush);
+    return () => {
+      window.removeEventListener("popstate", sync);
+      navigation?.removeEventListener("currententrychange", syncPush);
+    };
   }, [view]);
   // replaceState keeps the admin router's history entry and state.
   useEffect(() => {
@@ -1600,13 +1666,36 @@ function PageLoader() {
   );
 }
 
-interface PageShellProps {
+interface PageHeaderProps {
   page: PageName;
+  settings: UpscaleSettings;
+  subtitle?: ReactNode;
+  tabs?: ReactNode;
+}
+
+function PageHeader({ page, settings, subtitle, tabs }: PageHeaderProps) {
+  return (
+    <header className="grid gap-3 border-b border-kumo-line pb-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="grid min-w-0 max-w-3xl gap-1">
+          <h1 className="text-2xl font-semibold">{PAGE_TITLES[page]}</h1>
+          {subtitle && <p className="break-words text-sm text-kumo-subtle">{subtitle}</p>}
+        </div>
+        <Badge variant="secondary">
+          {UPSCALER_INFO[settings.upscaler].label} · target {settings.targetMegapixels} MP
+        </Badge>
+      </div>
+      {tabs}
+    </header>
+  );
+}
+
+interface PageShellProps {
   children: (settings: UpscaleSettings, setSettings: (settings: UpscaleSettings) => void) => ReactNode;
 }
 
-/** Each sidebar page: the settings and site info every page needs, toasts, and the header. */
-function PageShell({ page, children }: PageShellProps) {
+/** Each sidebar page: the settings and site info every page needs, and toasts. */
+function PageShell({ children }: PageShellProps) {
   const { settings, setSettings, error } = useSettings();
   const site = useSiteInfo();
   if (error) return <Banner variant="error" title="Couldn't load the image upscale plugin" description={error} />;
@@ -1615,15 +1704,7 @@ function PageShell({ page, children }: PageShellProps) {
     // Plugin pages bundle their own copy of Kumo, which can't see the admin's toast provider.
     <Toasty>
       <SiteProvider value={site}>
-        <div className="grid gap-6">
-          <header className="flex flex-wrap items-center justify-between gap-3 border-b border-kumo-line pb-4">
-            <h1 className="text-2xl font-semibold">{PAGE_TITLES[page]}</h1>
-            <Badge variant="secondary">
-              {UPSCALER_INFO[settings.upscaler].label} · target {settings.targetMegapixels} MP
-            </Badge>
-          </header>
-          {children(settings, setSettings)}
-        </div>
+        <div className="grid gap-6">{children(settings, setSettings)}</div>
       </SiteProvider>
     </Toasty>
   );
@@ -1717,47 +1798,75 @@ function LibraryPageContent({ view, settings }: { view: LibraryView; settings: U
     }
   }, [url.query, openImage, toasts]);
 
+  const site = useSite();
   const backLabel = PAGE_TITLES[view];
-  if (completed) {
-    return (
-      <ResultView completed={completed} backLabel={backLabel} findingNext={findingNext} onNext={openNextCandidate} onBack={url.close} />
-    );
-  }
-  if (url.imageId) {
-    if (!image) return <PageLoader />;
-    if ("error" in image) {
+  const openName = completed ? completed.image.filename : image && !("error" in image) ? image.filename : null;
+  const subtitle = url.imageId
+    ? openName && (
+        <>
+          Viewing <span className="font-medium text-kumo-default">{openName}</span>
+        </>
+      )
+    : view === "cleanup"
+      ? cleanupStepDescription(url.query.filter, site.words)
+      : libraryDescription(url.query.filter, settings);
+  const cleanupTabs = view === "cleanup" && !url.imageId && (
+    <Tabs
+      variant="segmented"
+      className="w-fit max-w-full"
+      aria-label="Cleanup step"
+      value={url.query.filter}
+      onValueChange={(value) => url.setQuery({ ...url.query, page: 1, filter: viewFilter(view, value) })}
+      tabs={VIEW_FILTERS.cleanup.map((step) => ({ value: step, label: <CleanupStepLabel step={step} summary={cleanupSummary} /> }))}
+    />
+  );
+  const content = () => {
+    if (completed) {
       return (
-        <div className="grid gap-4">
-          <Button variant="ghost" size="sm" icon={ArrowLeftIcon} className="w-fit" onClick={url.close}>
-            {backLabel}
-          </Button>
-          <Banner variant="error" title="Couldn't open this image" description={image.error} />
-        </div>
+        <ResultView completed={completed} backLabel={backLabel} findingNext={findingNext} onNext={openNextCandidate} onBack={url.close} />
       );
     }
-    return <ImageDetail key={image.id} image={image} settings={settings} backLabel={backLabel} onBack={url.close} onDone={handleDone} />;
-  }
+    if (url.imageId) {
+      if (!image) return <PageLoader />;
+      if ("error" in image) {
+        return (
+          <div className="grid gap-4">
+            <Button variant="ghost" size="sm" icon={ArrowLeftIcon} className="w-fit" onClick={url.close}>
+              {backLabel}
+            </Button>
+            <Banner variant="error" title="Couldn't open this image" description={image.error} />
+          </div>
+        );
+      }
+      return <ImageDetail key={image.id} image={image} settings={settings} onDone={handleDone} />;
+    }
+    return (
+      <div className="grid gap-4">
+        {view === "library" && <ImagesReachableBanner />}
+        <LibraryTab
+          view={view}
+          settings={settings}
+          query={url.query}
+          onQueryChange={url.setQuery}
+          onSelect={openImage}
+          imageHref={(row) => url.href(row.id)}
+          selection={selection}
+          onSelectionChange={setSelection}
+          pairsSeen={pairsSeen}
+          allMatching={allMatching}
+          onAllMatchingChange={setAllMatching}
+          queueEnabled={queueEnabled}
+          cleanupSummary={cleanupSummary}
+          onCleanupChanged={onCleanupChanged}
+        />
+      </div>
+    );
+  };
   return (
-    <div className="grid gap-4">
-      {view === "library" && <ImagesReachableBanner />}
-      <LibraryTab
-        view={view}
-        settings={settings}
-        query={url.query}
-        onQueryChange={url.setQuery}
-        onSelect={openImage}
-        imageHref={(row) => url.href(row.id)}
-        selection={selection}
-        onSelectionChange={setSelection}
-        pairsSeen={pairsSeen}
-        allMatching={allMatching}
-        onAllMatchingChange={setAllMatching}
-        queueEnabled={queueEnabled}
-        onQueued={() => window.location.assign(pageUrl("jobs"))}
-        cleanupSummary={cleanupSummary}
-        onCleanupChanged={onCleanupChanged}
-      />
-    </div>
+    <>
+      <PageHeader page={view} settings={settings} subtitle={subtitle} tabs={cleanupTabs} />
+      {content()}
+    </>
   );
 }
 
@@ -1774,19 +1883,37 @@ function RootRedirect() {
 }
 
 function LibraryPage() {
-  return <PageShell page="library">{(settings) => <LibraryPageContent view="library" settings={settings} />}</PageShell>;
+  return <PageShell>{(settings) => <LibraryPageContent view="library" settings={settings} />}</PageShell>;
 }
 
 function CleanupPage() {
-  return <PageShell page="cleanup">{(settings) => <LibraryPageContent view="cleanup" settings={settings} />}</PageShell>;
+  return <PageShell>{(settings) => <LibraryPageContent view="cleanup" settings={settings} />}</PageShell>;
 }
 
 function JobsPage() {
-  return <PageShell page="jobs">{() => <BatchJobsTab />}</PageShell>;
+  return (
+    <PageShell>
+      {(settings) => (
+        <>
+          <PageHeader page="jobs" settings={settings} subtitle="Batches running on the server queue. Jobs are removed after 30 days." />
+          <BatchJobsTab />
+        </>
+      )}
+    </PageShell>
+  );
 }
 
 function SettingsPage() {
-  return <PageShell page="settings">{(settings, setSettings) => <SettingsTab settings={settings} onSaved={setSettings} />}</PageShell>;
+  return (
+    <PageShell>
+      {(settings, setSettings) => (
+        <>
+          <PageHeader page="settings" settings={settings} />
+          <SettingsTab settings={settings} onSaved={setSettings} />
+        </>
+      )}
+    </PageShell>
+  );
 }
 
 function BatchRun() {

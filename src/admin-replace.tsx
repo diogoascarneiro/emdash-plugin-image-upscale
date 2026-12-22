@@ -2,7 +2,18 @@ import { Badge, Banner, Button, Checkbox, Dialog, Loader, Radio, Switch, type Ba
 import { CaretDownIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { useEffect, useState, type ReactNode } from "react";
 import { editorUrl, errorMessage, replaceApi } from "./admin-api";
-import { countOf, formatDimensions, LocaleTag, plural, REVISIONS_NOTE, Thumbnail, useSite, type ContentWords } from "./admin-shared";
+import {
+  countOf,
+  EntryLinks,
+  formatDimensions,
+  LocaleTag,
+  plural,
+  REVISIONS_NOTE,
+  Thumbnail,
+  useEntryInfo,
+  useSite,
+  type ContentWords,
+} from "./admin-shared";
 import { groupTranslations } from "./translations";
 import { archivedOriginalFilename } from "./plan";
 import { runWithConcurrency } from "./pool";
@@ -10,6 +21,7 @@ import {
   deletesOriginal,
   goesLive,
   postKey,
+  previewPosts,
   previewReplace,
   replaceInPosts,
   type PostOutcome,
@@ -17,11 +29,13 @@ import {
   type PublishingState,
   type ReplaceSummary,
 } from "./replace";
-import type { MediaPreview } from "./upscale";
+import type { MediaPreview, MediaUsage } from "./upscale";
 
 export interface ReplacePair {
   original: MediaPreview;
   copy: MediaPreview;
+  /** Posts already known to show the original, listed straight away while the full scan looks for links to it. */
+  usedIn?: MediaUsage["entries"];
 }
 
 export type ReplaceOutcome = ReplaceSummary | { error: string };
@@ -72,7 +86,12 @@ export const POST_OUTCOME_LABELS: Record<PostOutcome, { label: string; variant: 
 const PREVIEWS_AT_A_TIME = 2;
 
 type Publish = "publish" | "draft";
-type Preview = { posts: PostPreview[]; otherReferences: string[] };
+type Preview = {
+  posts: PostPreview[];
+  otherReferences: string[];
+  /** Only the posts known up front so far: the full scan is still running, or failed. */
+  partial?: "scanning" | "failed";
+};
 type LoadedPreview = Preview | { error: string };
 
 function PostLink({ collection, id, title }: { collection: string; id: string; title: string | null }) {
@@ -84,17 +103,21 @@ function PostLink({ collection, id, title }: { collection: string; id: string; t
 }
 
 function SummaryView({ pair, result }: { pair: ReplacePair; result: ReplaceOutcome }) {
+  const info = useEntryInfo("error" in result ? [] : result.posts);
   if ("error" in result) return <Banner variant="error" title={`Couldn't replace ${pair.original.filename}`} description={result.error} />;
   const leftovers = [...result.remaining.entries.map((entry) => entry.title ?? entry.id), ...result.remaining.otherReferences];
   return (
     <div className="grid gap-2">
       <ul className="grid divide-y divide-kumo-line rounded-lg border border-kumo-line text-sm">
         {result.posts.map((post) => (
-          <li key={postKey(post)} className="grid gap-0.5 px-3 py-2">
-            <span className="flex items-center justify-between gap-2">
-              <PostLink {...post} />
-              <Badge variant={POST_OUTCOME_LABELS[post.outcome].variant}>{POST_OUTCOME_LABELS[post.outcome].label}</Badge>
+          <li key={postKey(post)} className="grid min-w-0 gap-1 px-3 py-2">
+            <span className="flex min-w-0 items-start justify-between gap-2">
+              <span className="min-w-0 break-words font-medium">{post.title ?? post.id}</span>
+              <Badge className="shrink-0" variant={POST_OUTCOME_LABELS[post.outcome].variant}>
+                {POST_OUTCOME_LABELS[post.outcome].label}
+              </Badge>
             </span>
+            <EntryLinks collection={post.collection} id={post.id} liveUrl={info.get(postKey(post))?.liveUrl} />
             {post.message && <span className="text-kumo-subtle">{post.message}</span>}
           </li>
         ))}
@@ -137,15 +160,31 @@ function useReplacePlan(pairs: ReplacePair[], active: boolean) {
       ids.split(","),
       PREVIEWS_AT_A_TIME,
       async (id) => {
-        let loaded: LoadedPreview;
-        try {
-          loaded = await previewReplace(replaceApi, id);
-        } catch (err) {
-          loaded = { error: errorMessage(err) };
+        let known: PostPreview[] = [];
+        const show = (loaded: LoadedPreview) => {
+          if (cancelled) return;
+          setPreviews((current) => new Map(current).set(id, loaded));
+          if ("error" in loaded) return;
+          // Posts listed earlier keep their tick or untick; new ones start ticked.
+          const listed = new Set(known.map(postKey));
+          setSelected((current) => {
+            const ticked = current.get(id);
+            const keys = loaded.posts.map(postKey).filter((key) => !listed.has(key) || ticked?.has(key));
+            return new Map(current).set(id, new Set(keys));
+          });
+          known = loaded.posts;
+        };
+        const usedIn = pairs.find((pair) => pair.original.id === id)?.usedIn ?? [];
+        // The list is only a head start, so if it can't be read the full scan decides.
+        if (usedIn.length > 0) {
+          const posts = await previewPosts(replaceApi, usedIn).catch(() => []);
+          if (posts.length > 0) show({ posts, otherReferences: [], partial: "scanning" });
         }
-        if (cancelled) return;
-        setPreviews((current) => new Map(current).set(id, loaded));
-        if (!("error" in loaded)) setSelected((current) => new Map(current).set(id, new Set(loaded.posts.map(postKey))));
+        try {
+          show(await previewReplace(replaceApi, id));
+        } catch (err) {
+          show(known.length > 0 ? { posts: known, otherReferences: [], partial: "failed" } : { error: errorMessage(err) });
+        }
       },
       () => cancelled,
     );
@@ -192,7 +231,11 @@ function useReplacePlan(pairs: ReplacePair[], active: boolean) {
     setPostsFor: (id: string, keys: Set<string>) => setSelected((current) => new Map(current).set(id, keys)),
     postsOf,
     pickedOf,
-    loading: pairs.some((pair) => !previews.has(pair.original.id)),
+    // Waits for the full scan too, so posts that only link to the image aren't missed.
+    loading: pairs.some(({ original }) => {
+      const preview = previews.get(original.id);
+      return !preview || ("partial" in preview && preview.partial === "scanning");
+    }),
     pickedCount: picked.length,
     publishCount: picked.filter((post) => goesLive(post, publish === "publish")).length,
     // The choice only changes published posts in collections with drafts.
@@ -352,6 +395,15 @@ function PreviewState({ preview }: { preview: LoadedPreview | undefined }) {
     );
   }
   if ("error" in preview) return <Banner variant="error" title={`Couldn't find the ${words.many}`} description={preview.error} />;
+  if (preview.partial) {
+    return (
+      <p className="text-sm text-kumo-subtle" role="status">
+        {preview.partial === "scanning"
+          ? `Checking for ${words.many} that only link to it…`
+          : `Couldn't check for ${words.many} that only link to it. If any do, the old image is kept.`}
+      </p>
+    );
+  }
   if (preview.posts.length === 0) {
     return (
       <p className="text-sm text-kumo-subtle">
@@ -437,7 +489,7 @@ export function InlineReplace({ pair, actions }: InlineReplaceProps) {
               loading={plan.running}
               onClick={() => void plan.run().then(() => setConfirmOpen(false))}
             >
-              Replace
+              {plan.running ? "Replacing…" : "Replace"}
             </Button>
           </div>
         </Dialog>
@@ -481,7 +533,7 @@ function PairGroup({ pair, plan }: { pair: ReplacePair; plan: ReplacePlan }) {
           {count} of {countOf(posts.length, words)} {open ? <CaretDownIcon aria-hidden /> : <CaretRightIcon aria-hidden />}
         </Button>
       </div>
-      {posts.length === 0 && <PreviewState preview={plan.previews.get(id)} />}
+      <PreviewState preview={plan.previews.get(id)} />
       {open && posts.length > 0 && (
         <div id={listId} className="pl-7">
           <PostChecklist
@@ -561,11 +613,6 @@ export function ReplaceDialog({ pairs, open, onClose, onReplaced }: ReplaceDialo
               </ul>
             )}
             {!plan.loading && plan.pickedCount > 0 && <ReplaceOptionsFields plan={plan} single={single} />}
-            {plan.running && (
-              <span className="flex items-center gap-2 text-kumo-subtle" aria-live="polite">
-                <Loader size="sm" aria-hidden /> {single ? "Replacing…" : `Replaced ${plan.progress} of ${pairs.length} images…`}
-              </span>
-            )}
           </div>
         )}
 
@@ -585,7 +632,13 @@ export function ReplaceDialog({ pairs, open, onClose, onReplaced }: ReplaceDialo
                 disabled={plan.loading || plan.pickedCount === 0 || (plan.deleting && !plan.deleteConfirmed)}
                 onClick={() => void plan.run().then(onReplaced)}
               >
-                Replace in {countOf(plan.pickedCount, words)}
+                {plan.running
+                  ? single
+                    ? "Replacing…"
+                    : `Replacing… ${plan.progress} of ${pairs.length}`
+                  : plan.loading || plan.pickedCount === 0
+                    ? "Replace"
+                    : `Replace in ${countOf(plan.pickedCount, words)}`}
               </Button>
             </>
           )}

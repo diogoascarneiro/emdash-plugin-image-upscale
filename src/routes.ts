@@ -84,7 +84,9 @@ const mcpUpscaleSchema = z.object({
   allowTransparent: z
     .boolean()
     .optional()
-    .describe("Upscale even if the image has transparent areas, which will probably turn black or a solid colour. Off by default."),
+    .describe(
+      "Upscale even if the image has transparent areas, which will likely turn into a solid color, usually white or black. Off by default.",
+    ),
 });
 
 const mcpBatchStartSchema = z
@@ -287,7 +289,7 @@ export const mcpTools = {
   },
   upscale_image: {
     description:
-      "Upscales one image. Images used in content get a new upscaled copy and keep the original; unused images are replaced in place and the original is kept as a renamed copy. Takes 10–30 seconds. Images with transparent areas are refused unless allowTransparent is true; ask the user first, because those areas will probably turn black or a solid colour.",
+      "Upscales one image. Images used in content get a new upscaled copy and keep the original; unused images are replaced in place and the original is kept as a renamed copy. Takes 10–30 seconds. Images with transparent areas are refused unless allowTransparent is true; ask the user first, because those areas will likely turn into a solid color, usually white or black.",
     route: "mcp/upscale",
     input: mcpUpscaleSchema,
   },

@@ -203,8 +203,39 @@ describe("library queries on SQLite", () => {
 
   it("reads entry info by id", async () => {
     expect(await findEntryInfo([{ collection: "posts", id: "p1" }])).toEqual([
-      { collection: "posts", id: "p1", locale: "en", translationGroup: null, slug: "linking-post" },
+      { collection: "posts", id: "p1", locale: "en", translationGroup: null, slug: "linking-post", liveUrl: null },
     ]);
+  });
+  it("adds the public URL of a published entry", async () => {
+    const outer = requestContext.db; // openDb points the request context at its own database.
+    const own = (await openDb()).db;
+    try {
+      await sql`UPDATE _emdash_collections SET url_pattern = '/{year}/{slug}/' WHERE slug = 'posts'`.execute(own);
+      await sql`INSERT INTO ec_posts (id, slug, status, published_at) VALUES ('live', 'live-post', 'published', '2026-02-03T00:00:00Z')`.execute(
+        own,
+      );
+      expect(await findEntryInfo([{ collection: "posts", id: "live" }])).toMatchObject([{ liveUrl: "/2026/live-post/" }]);
+      await sql`UPDATE _emdash_collections SET routable = 0 WHERE slug = 'posts'`.execute(own);
+      expect(await findEntryInfo([{ collection: "posts", id: "live" }])).toMatchObject([{ liveUrl: null }]);
+    } finally {
+      requestContext.db = outer;
+    }
+  });
+
+  it("has no live URL for a draft, and skips a collection that doesn't exist", async () => {
+    const outer = requestContext.db;
+    const own = (await openDb()).db;
+    try {
+      await sql`INSERT INTO ec_posts (id, slug, status) VALUES ('draft', 'draft-post', 'draft')`.execute(own);
+      expect(
+        await findEntryInfo([
+          { collection: "posts", id: "draft" },
+          { collection: "nope", id: "draft" },
+        ]),
+      ).toMatchObject([{ id: "draft", slug: "draft-post", liveUrl: null }]);
+    } finally {
+      requestContext.db = outer;
+    }
   });
 
   it("binds the list of used ULIDs once per query, since D1 caps one value at about 2 MB", async () => {
