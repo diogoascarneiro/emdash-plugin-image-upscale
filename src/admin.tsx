@@ -25,7 +25,7 @@ import { runWithConcurrency } from "./pool";
 import { BatchBar, BatchJobsTab, BatchRunPage, useJobsOverview } from "./admin-batch";
 import { pluginPageUrl } from "./batch-run";
 import { DeleteBar, DeleteDialog, LinkOlderCopies, type DeleteTarget } from "./admin-cleanup";
-import { ReplaceBar, ReplaceDialog, type ReplacePair } from "./admin-replace";
+import { ReplaceBar, ReplaceDialog, type ReplaceOutcome, type ReplacePair } from "./admin-replace";
 import { InlineReplace } from "./admin-replace";
 import {
   CollectionTag,
@@ -224,6 +224,8 @@ interface LibraryTabProps {
   view: LibraryView;
   settings: UpscaleSettings;
   query: LibraryQuery;
+  /** Changes whenever the query comes from the URL instead of this tab. */
+  urlVersion: number;
   onQueryChange: (query: LibraryQuery) => void;
   onSelect: (image: LibraryImage) => void;
   /** The link that opens an image, so rows can be opened in a new tab. */
@@ -352,6 +354,7 @@ function LibraryTab({
   view,
   settings,
   query,
+  urlVersion,
   onQueryChange,
   onSelect,
   imageHref,
@@ -381,6 +384,8 @@ function LibraryTab({
     const timer = setTimeout(() => onQueryChange({ ...query, search: searchText.trim(), page: 1 }), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [searchText, query, onQueryChange]);
+  // Back, Forward or the sidebar link changed the URL: its search wins over text typed here, including text still waiting.
+  useEffect(() => setSearchText(query.search), [urlVersion]);
 
   const { page, search, collection, filter, sort } = query;
   const site = useSite();
@@ -934,9 +939,18 @@ function CompareSideBySide({ before, after }: { before: MediaPreview; after: Med
   );
 }
 
+interface CopyComparisonProps {
+  original: LibraryImage;
+  copy: MediaPreview;
+  usedIn: MediaUsage["entries"];
+  onReplaced: (originalDeleted: boolean) => void;
+}
+
 /** Shown in place of the preview when the image already has an upscaled copy. */
-function CopyComparison({ original, copy, usedIn }: { original: LibraryImage; copy: MediaPreview; usedIn: MediaUsage["entries"] }) {
+function CopyComparison({ original, copy, usedIn, onReplaced }: CopyComparisonProps) {
   const [replacing, setReplacing] = useState(false);
+  // Passed on once the dialog closes, so its results stay readable.
+  const [outcome, setOutcome] = useState<ReplaceOutcome | null>(null);
   const [compareView, setCompareView] = useState("slider");
   const { words } = useSite();
   return (
@@ -966,7 +980,15 @@ function CopyComparison({ original, copy, usedIn }: { original: LibraryImage; co
         <ExternalLink href={copy.fileUrl}>Open copy</ExternalLink>
       </div>
       {replacing && (
-        <ReplaceDialog pairs={[{ original, copy, usedIn }]} open onClose={() => setReplacing(false)} onReplaced={() => undefined} />
+        <ReplaceDialog
+          pairs={[{ original, copy, usedIn }]}
+          open
+          onClose={() => {
+            setReplacing(false);
+            if (outcome && !("error" in outcome)) onReplaced(outcome.originalDeleted);
+          }}
+          onReplaced={(results) => setOutcome(results.get(original.id) ?? null)}
+        />
       )}
     </div>
   );
@@ -983,9 +1005,10 @@ interface ImageDetailProps {
   image: LibraryImage;
   settings: UpscaleSettings;
   onDone: (completed: CompletedUpscale) => void;
+  onReplaced: (originalDeleted: boolean) => void;
 }
 
-function ImageDetail({ image, settings, onDone }: ImageDetailProps) {
+function ImageDetail({ image, settings, onDone, onReplaced }: ImageDetailProps) {
   const [usage, setUsage] = useState<ResolvedUsage | null>(null);
   const [usageError, setUsageError] = useState<string | null>(null);
   const [target, setTarget] = useState(settings.targetMegapixels);
@@ -1082,7 +1105,7 @@ function ImageDetail({ image, settings, onDone }: ImageDetailProps) {
       <div className={`grid items-start gap-4 ${image.copy ? "" : "md:grid-cols-2"}`}>
         <section className="grid min-w-0 gap-3 rounded-lg border border-kumo-line bg-kumo-base p-4">
           {image.copy ? (
-            <CopyComparison original={image} copy={image.copy} usedIn={usage?.entries ?? []} />
+            <CopyComparison original={image} copy={image.copy} usedIn={usage?.entries ?? []} onReplaced={onReplaced} />
           ) : (
             <a href={image.fileUrl} target="_blank" rel="noopener noreferrer" className="flex justify-center rounded-md bg-kumo-tint p-2">
               <img
@@ -1610,12 +1633,14 @@ function useImageUrl(view: LibraryView) {
   const [initial] = useState(() => readUrlState(view, window.location.search));
   const [query, setQuery] = useState(initial.query);
   const [imageId, setImageId] = useState(initial.imageId);
+  const [urlVersion, setUrlVersion] = useState(0);
   useEffect(() => {
     const sync = () => {
       if (!onPage(view)) return;
       const state = readUrlState(view, window.location.search);
       setQuery(state.query);
       setImageId(state.imageId);
+      setUrlVersion((version) => version + 1);
     };
     // The sidebar link to this same page only pushes a URL, which fires no popstate.
     const syncPush = (event: Event & { navigationType?: string }) => event.navigationType === "push" && sync();
@@ -1644,7 +1669,7 @@ function useImageUrl(view: LibraryView) {
   const close = useCallback(() => {
     if (!leaveImageEntry(window)) setImageId(null);
   }, []);
-  return { query, setQuery, imageId, open, close, href: (id: string) => urlFor(view, query, id) };
+  return { query, setQuery, imageId, urlVersion, open, close, href: (id: string) => urlFor(view, query, id) };
 }
 
 function useSettings() {
@@ -1710,8 +1735,8 @@ function PageShell({ children }: PageShellProps) {
   );
 }
 
-/** The image `imageId` names: the one clicked if it's that one, otherwise loaded by id. */
-function useOpenImage(imageId: string | null, clicked: LibraryImage | null) {
+/** The image `imageId` names: the one clicked if it's that one, otherwise loaded by id, and again when `version` changes. */
+function useOpenImage(imageId: string | null, clicked: LibraryImage | null, version: number) {
   const [loaded, setLoaded] = useState<LibraryImage | { error: string } | null>(null);
   const known = clicked && clicked.id === imageId ? clicked : null;
   useEffect(() => {
@@ -1724,7 +1749,7 @@ function useOpenImage(imageId: string | null, clicked: LibraryImage | null) {
     return () => {
       cancelled = true;
     };
-  }, [imageId, known]);
+  }, [imageId, known, version]);
   return known ?? loaded;
 }
 
@@ -1732,7 +1757,12 @@ function LibraryPageContent({ view, settings }: { view: LibraryView; settings: U
   const toasts = useKumoToastManager();
   const url = useImageUrl(view);
   const [clicked, setClicked] = useState<LibraryImage | null>(null);
-  const image = useOpenImage(url.imageId, clicked);
+  const [imageVersion, setImageVersion] = useState(0);
+  const image = useOpenImage(url.imageId, clicked, imageVersion);
+  // The clicked row is only a head start: once it's left, it may be upscaled or replaced, so opening it again loads it fresh.
+  useEffect(() => {
+    if (clicked && clicked.id !== url.imageId) setClicked(null);
+  }, [clicked, url.imageId]);
   const [completed, setCompleted] = useState<CompletedUpscale | null>(null);
   const [findingNext, setFindingNext] = useState(false);
   const [selection, setSelection] = useState<Map<string, string>>(new Map());
@@ -1777,6 +1807,17 @@ function LibraryPageContent({ view, settings }: { view: LibraryView; settings: U
     setCleanupVersion((version) => version + 1);
     setCompleted(done);
   }, []);
+
+  const handleReplaced = (originalDeleted: boolean) => {
+    onCleanupChanged();
+    if (originalDeleted) {
+      setSelection((current) => new Map([...current].filter(([id]) => id !== url.imageId)));
+      url.close();
+      return;
+    }
+    setClicked(null);
+    setImageVersion((version) => version + 1);
+  };
 
   const openNextCandidate = useCallback(async () => {
     setFindingNext(true);
@@ -1838,7 +1879,7 @@ function LibraryPageContent({ view, settings }: { view: LibraryView; settings: U
           </div>
         );
       }
-      return <ImageDetail key={image.id} image={image} settings={settings} onDone={handleDone} />;
+      return <ImageDetail key={image.id} image={image} settings={settings} onDone={handleDone} onReplaced={handleReplaced} />;
     }
     return (
       <div className="grid gap-4">
@@ -1847,6 +1888,7 @@ function LibraryPageContent({ view, settings }: { view: LibraryView; settings: U
           view={view}
           settings={settings}
           query={url.query}
+          urlVersion={url.urlVersion}
           onQueryChange={url.setQuery}
           onSelect={openImage}
           imageHref={(row) => url.href(row.id)}
